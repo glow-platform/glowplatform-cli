@@ -1,0 +1,47 @@
+# The public mirror's own publish workflow. The export places this file at .github/workflows/publish.yml in
+# the mirror; the leak scan refuses any other .github/ file, and this one unless it is byte for byte this
+# template.
+#
+# The mirror holds the package exactly as npm publishes it (dist/glow.js already built), so this workflow
+# builds nothing and runs no package scripts: it checks that the tag is the package's version and that the
+# licence is MIT, skips a version npm already has, and publishes with provenance, which npm records against
+# the mirror.
+name: publish
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+  id-token: write # npm provenance
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: The tag is the package's version
+        run: |
+          v="$(node -p 'require("./package.json").version')"
+          test "${GITHUB_REF_NAME}" = "v${v}" || { echo "tag ${GITHUB_REF_NAME} is not v${v}"; exit 1; }
+          test "$(node -p 'require("./package.json").license')" = "MIT" || { echo "license is not MIT"; exit 1; }
+      - name: Already published?
+        id: seen
+        run: |
+          name="$(node -p 'require("./package.json").name')"; v="$(node -p 'require("./package.json").version')"
+          if npm view "${name}@${v}" version >/dev/null 2>&1; then echo "published=yes" >> "$GITHUB_OUTPUT"; else echo "published=no" >> "$GITHUB_OUTPUT"; fi
+      - name: Publish
+        if: steps.seen.outputs.published == 'no'
+        run: npm publish --provenance --access public --ignore-scripts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

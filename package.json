@@ -1,0 +1,20 @@
+{
+  "name": "@glowplatform/cli",
+  "version": "0.1.0",
+  "description": "glow: the command line for Apps on Glow Platform",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "glow": "dist/glow.js"
+  },
+  "engines": {
+    "node": ">=22.15"
+  },
+  "files": [
+    "dist/glow.js"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/glow-platform/glowplatform-cli.git"
+  }
+}
