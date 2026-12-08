@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 const SURVEY_ANSWER = 2;
 export const DEFAULT_API = "https://api.glowplatform.app";
 export const SECRET_MAX_BYTES = 64 * 1024;
@@ -114,12 +114,12 @@ async function billingSetup(c     , client        )                {
 }
 const usdOf = (cents         ) => `US$${(Number(cents ?? 0) / 100).toFixed(2)}`;
 function quoteText(q     )           {
-  const card = q.card ? `${clean(q.card.brand)} ending ${clean(q.card.last4)}` : "none on file";
-  const what = q.extra ? `An extra App, ${clean(q.extra)}` : `The ${clean(q.plan)} plan${q.from ? ` (from ${clean(q.from)})` : ""}`;
+  const card = q.card ? `card: ${clean(q.card.brand)} ending ${clean(q.card.last4)}` : `payment method: ${q.method && q.method !== "card" ? `${clean(q.method)}, ` : ""}the one on file`;
+  const what = q.addon ? `${q.addon.quantity === 1 ? "An extra Dev Environment" : `${clean(q.addon.quantity)} extra Dev Environments`}` : q.extra ? `An extra App, ${clean(q.extra)}` : `The ${clean(q.plan)} plan${q.from ? ` (from ${clean(q.from)})` : ""}`;
   return [
     ...(q.why ? [clean(q.why)] : []),
-    `Client: ${clean(q.client)}; card: ${card}.`,
-    `${what}: ${usdOf(q.monthlyCents)} a month.`,
+    `Client: ${clean(q.client)}; ${card}.`,
+    `${what}: ${usdOf(q.monthlyCents)} a month${q.addon ? " from the next renewal, before tax" : ""}.`,
     `Charged today: ${usdOf(q.todayCents)}${q.discountCents ? `, after a ${usdOf(q.discountCents)} discount` : ""}${q.balanceCents ? `, ${usdOf(Math.abs(q.balanceCents))} from the Client's balance` : ""}, with ${usdOf(q.taxCents)} tax.`,
     `Next renewal: ${clean(String(q.renewsAt ?? "").slice(0, 10))}.`,
     `Quote ${clean(q.id)}, good for 30 minutes.`,
@@ -143,7 +143,7 @@ async function yesTo(c     , line        , ask                    , question    
   }
   return String(q.id);
 }
-const BOOLEAN = new Set(["confirm-addon", "yes", "once", "json", "wait", "print", "editor", "help", "version", "operator", "shopify", "rw", "accept-webhook-loss", "offline", "no-migrate", "no-shopify", "invite", "new-client", "revoke", "clients-own", "agency", "pre", "post", "app-deleted", "no-app", "no-store", "files", "now", "external", "card", "list", "dry-run", "full", "unused", "with-extras", "client-asked"]);
+const BOOLEAN = new Set(["confirm-addon", "yes", "once", "json", "wait", "print", "editor", "help", "version", "operator", "shopify", "rw", "accept-webhook-loss", "offline", "no-migrate", "no-shopify", "invite", "new-client", "revoke", "clients-own", "agency", "pre", "post", "app-deleted", "no-app", "no-store", "files", "now", "external", "card", "list", "dry-run", "full", "unused", "with-extras", "client-asked", "restart"]);
 const QUOTE_ARG = /^q_[A-Za-z0-9]{20}$/;
 const ALIASES                         = { a: "app", h: "help", v: "version", m: "message" };
 export function parseArgs(argv          )       {
@@ -302,8 +302,10 @@ export class Api {
     if (this.bearer) headers.authorization = `Bearer ${this.bearer}`;
     if (body !== undefined) headers["content-type"] = "application/json";
     let res          ;
+    let text        ;
     try {
       res = await this.fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(120_000) });
+      text = await res.text();
     } catch (error) {
       throw new CliError(`Could not reach ${this.base}: ${clean((error         ).message)}.`);
     }
@@ -311,7 +313,6 @@ export class Api {
     const exp = res.headers.get("glow-session-expires");
     const cap = res.headers.get("glow-session-ends-by");
     if (exp && cap && !Number.isNaN(Date.parse(exp)) && !Number.isNaN(Date.parse(cap))) this.session = { expiresAt: exp, endsBy: cap };
-    const text = await res.text();
     let json      = null;
     try {
       json = text ? JSON.parse(text) : null;
@@ -333,7 +334,13 @@ export function refusal(r       )           {
 }
 const LINK_POLL_MS = 5_000;
 const CREATE_WAIT_MS = 60 * 60_000;
+const PLAN_FROM                                             = {
+  flag: () => "from --plan.",
+  client: (client) => `the plan picked for ${client} on its billing page. Give --plan to use another.`,
+  default: () => "the default. Give --plan to use another.",
+};
 const CREATE_POLL_MS = 5_000;
+const CREATE_UNREACHED_TRIES = 3;
 const FOLLOWED = new Set(["link", "checkout", "install", "shopify", "provisioning", "registry"]);
 const ON_A_PERSON = new Set(["link", "checkout", "install"]);
 const OPENABLE                         = {
@@ -1155,6 +1162,80 @@ function syncPushRefused(envId        , r                                       
   return new CliError(`The sync agent refused ${clean(r.path ?? "the push")}: ${clean(r.error)}`, 1);
 }
 const SYNC_HOLD_WAIT = 330_000;
+export function syncWatch(root        , onChange                              , onError                     = () => {}, platform         = process.platform) {
+  if (platform !== "linux") {
+    const w = watch(root, { recursive: true }, (_event, name) => onChange(name === null ? null : String(name)));
+    w.on("error", onError);
+    return { close: () => w.close(), folders: ()                  => null };
+  }
+  const watched = new Map                                  ();
+  let closed = false;
+  const drop = (rel        ) => {
+    for (const [p, w] of watched) {
+      if (p !== rel && !p.startsWith(`${rel}/`)) continue;
+      watched.delete(p);
+      w.close();
+    }
+  };
+  const isFolder = (rel        ) => {
+    try {
+      return lstatSync(join(root, rel)).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  const add = (rel        , ig                                , found         ) => {
+    if (!watched.has(rel)) {
+      try {
+        const w = watch(join(root, rel), (event, name) => changed(rel, event, name === null ? null : String(name)));
+        w.on("error", onError);
+        watched.set(rel, w);
+      } catch (error     ) {
+        if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") onError(error);
+        return;
+      }
+    }
+    let names;
+    try {
+      names = readdirSync(join(root, rel), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of names) {
+      const p = rel ? `${rel}/${d.name}` : d.name;
+      if (d.isDirectory()) {
+        if (!ig.ignored(p, true)) add(p, ig, found);
+      } else if (found) onChange(p);
+    }
+  };
+  const changed = (dir        , event        , name               ) => {
+    if (closed) return;
+    if (name === null) return onChange(null);
+    const p = dir ? `${dir}/${name}` : name;
+    if (event === "rename") {
+      drop(p);
+      if (isFolder(p)) {
+        const ig = syncIgnorer(root);
+        if (!ig.ignored(p, true)) add(p, ig, true);
+      }
+    }
+    if (name === ".gitignore") {
+      const ig = syncIgnorer(root);
+      for (const rel of [...watched.keys()]) if (rel && ig.ignored(rel, true)) drop(rel);
+      add("", ig, false);
+    }
+    onChange(p);
+  };
+  add("", syncIgnorer(root), false);
+  return {
+    close() {
+      closed = true;
+      for (const w of watched.values()) w.close();
+      watched.clear();
+    },
+    folders: ()                  => [...watched.keys()].sort(),
+  };
+}
 export class EnvSync {
   version = 0;
   files = new Map                  ();
@@ -1212,10 +1293,11 @@ export class EnvSync {
   async start()                {
     mkdirSync(this.o.dir, { recursive: true });
     await this.connect();
-    this.watcher = watch(this.o.dir, { recursive: true }, () => {
+    const saved = () => {
       if (this.timer) clearTimeout(this.timer);
       this.timer = setTimeout(() => void this.serial(() => this.localChanges()), this.o.settle ?? 100);
-    });
+    };
+    this.watcher = syncWatch(this.o.dir, saved, (e) => this.o.log(`sync: a folder could not be watched: ${clean(e.message)}`), this.o.platform);
   }
   stop(error        ) {
     if (this.stopped) return;
@@ -2239,7 +2321,7 @@ export const COMMANDS            = [
       if (client !== undefined && !/^[a-z][a-z0-9]{2,39}$/.test(client)) throw usage("Name the Client: --client <client id>.");
       if (client !== undefined) body.client = client;
       const plan = flag(c.args, "plan");
-      if (plan !== undefined && !["starter", "standard", "business"].includes(plan)) throw usage("--plan is starter, standard (the default) or business. For a Client's second or later App, starter is the US$9 asleep extra App and standard the US$19 awake one.");
+      if (plan !== undefined && !["starter", "standard", "business"].includes(plan)) throw usage("--plan is starter, standard or business; without it, a Client's first App is on the plan picked on its billing page, and any other on standard. For a Client's second or later App, starter is the US$9 asleep extra App and standard the US$19 awake one.");
       if (plan !== undefined) body.plan = plan;
       if (has(c.args, "files")) body.files = true;
       body.kind = has(c.args, "no-shopify") ? "plain" : "shopify";
@@ -2253,16 +2335,33 @@ export const COMMANDS            = [
       const opened = new Set        ();
       let last = "";
       let follow = false;
+      let unreached = 0;
       for (;;) {
-        const r = await api.call("POST", "/apps", { ...body, follow });
+        let r       ;
+        try {
+          r = await api.call("POST", "/apps", { ...body, follow });
+          unreached = 0;
+        } catch (error) {
+          if (!(error instanceof CliError) || error.code !== 1) throw error;
+          if (++unreached <= CREATE_UNREACHED_TRIES && c.now() <= until) {
+            await sleepFor(c.sleep, CREATE_POLL_MS);
+            continue;
+          }
+          if (c.json) c.io.out(jsonOut({ status: "failed", step: "unreachable", message: error.message }));
+          throw new CliError(`${error.message} glow app create did not finish: the run is kept on the Platform, so run the same glow app create again to carry on from where it stopped.`);
+        }
         if ((r.status === 409 && r.body?.error === "create_busy") || ((r.status === 429 || r.status === 503) && r.retryAfterMs !== undefined)) {
           if (c.now() > until) throw refusal(r);
           await sleepFor(c.sleep, Math.max(1000, r.retryAfterMs ?? 3000));
           continue;
         }
         if (r.status < 200 || r.status >= 300) throw refusal(r);
-        follow = true;
         const v = r.body ?? {};
+        if (!follow && !c.json) {
+          const from = PLAN_FROM[v.planFrom          ];
+          if (from) c.io.err(`Plan: ${clean(v.plan)}, ${from(clean(v.client))}`);
+        }
+        follow = true;
         const w = v.waiting ?? null;
         const url = w?.page ? `${c.base}${w.page}` : (w?.url ?? "");
         const line = `${clean(v.step)}: ${clean(v.message)}`;
@@ -2380,6 +2479,26 @@ export const COMMANDS            = [
         ...(stored.length ? [`Release ${stored.length > 1 ? "each" : "it"} again so it reads the new value: ${stored.map((x) => `glow deploy ${clean(x.app)}`).join(", then ")}`] : []),
       ]);
       return results.every((x) => x.state === "stored" || x.state === "unchanged") ? 0 : 1;
+    },
+  },
+  {
+    path: ["app", "provision"],
+    usage: "glow app provision <app> [--restart]",
+    summary: "Operator: where a created App's provisioning stands, step by step; --restart starts it again from its first unfinished step",
+    group: "Session",
+    audience: "operator",
+    flags: ["restart"],
+    async run(c) {
+      const [id, ...extra] = c.args.positionals;
+      if (!id || extra.length) throw usage("glow app provision <app> [--restart], with the created App's id or its Dev App's.");
+      if (!/^[a-z][a-z0-9]{2,19}$/.test(id)) throw usage("That is not an App id.");
+      const b = has(c.args, "restart") ? await c.api().ok("POST", `/apps/${id}/provision`, {}) : await c.api().ok("GET", `/apps/${id}/provision`);
+      const steps                                                 = Array.isArray(b.steps) ? b.steps : [];
+      print(c, b, () => [
+        `${clean(b.prod)} and its Dev App ${clean(b.dev)}: provisioning is ${clean(b.phase)}${b.at ? ` at ${clean(b.at.env)} ${clean(b.at.step)}` : ""}${b.started ? " (started again)" : ""}`,
+        ...steps.map((s) => `  ${clean(s.env).padEnd(5)} ${clean(s.step).padEnd(10)} ${clean(s.state)}`),
+        ...(b.phase === "owner" || b.phase === "failed" ? [`Next, as the owner, from a checkout of main: ops/provision/owner.py ${clean(id)}`] : []),
+      ]);
     },
   },
   {
@@ -2548,32 +2667,39 @@ export const COMMANDS            = [
   },
   {
     path: ["env", "create"],
-    usage: "glow env create [app] [--resume <env>] [--confirm-addon]",
+    usage: "glow env create [app] [--resume <env>] [--yes <quote id>]",
     summary: "Make yourself a Dev Environment: the App and its database, running in the cloud (writer)",
     group: "Environments",
     audience: "developer",
-    flags: ["app", "resume", "confirm-addon"],
+    flags: ["app", "resume", "confirm-addon", "yes", "yes-quote"],
     async run(c) {
       const { app } = await appOf(c, 0);
       const resumeArg = flag(c.args, "resume");
       if (resumeArg !== undefined && !ENV_ARG.test(resumeArg)) throw usage(`${clean(resumeArg)} is not a Dev Environment id (glow env list shows them).`);
+      const line = `glow env create ${app}`;
+      const given = flag(c.args, "yes-quote");
+      if (has(c.args, "yes") && !given) throw usage(`--yes takes the quote's id (q_...), the one ${line} shows: a bare --yes is not a yes to a price.`);
+      if (given && resumeArg !== undefined) throw usage("--resume carries on with a Dev Environment and buys nothing: leave out --yes.");
       const api = c.api();
-      const until = c.now() + ENV_CREATE_WAIT_MS;
+      let until = c.now() + ENV_CREATE_WAIT_MS;
       let resume = resumeArg;
-      let confirmed = false;
+      let ask                          = given ? { quote: given } : {};
+      let purchase      = null;
       let last = "";
       let lastNote = "";
       let failures = 0;
       let failedAt = "";
       for (;;) {
-        const r = await api.call("POST", `/apps/${app}/envs`, resume ? { resume } : confirmed ? { confirmed: true } : {});
-        if (!resume && !confirmed && r.status === 409 && r.body?.error === "dev_env_limit") {
-          let consent = c.args.flags.has("confirm-addon");
-          if (!consent && !c.json && c.io.stdinIsTty) {
-            consent = /^(y|yes)$/i.test((await c.io.prompt("An extra Dev Environment costs $10/month, prorated and without the preview discount. Buy it? [y/N] ")).trim());
-          }
-          if (!consent) throw refusal({ ...r, body: { ...r.body, message: `${r.body.message} An extra Dev Environment costs $10/month. To approve this purchase, run again with --confirm-addon.` } });
-          confirmed = true;
+        const r = await api.call("POST", `/apps/${app}/envs`, resume ? { resume } : ask);
+        if (!resume && !Object.keys(ask).length && r.status === 409 && r.body?.error === "dev_env_limit") {
+          ask = { addon: true };
+          continue;
+        }
+        if (!resume && r.status === 200 && r.body?.confirmed === false) {
+          const yes = await yesTo(c, line, async () => r.body.quote, (q) => `Pay ${usdOf(q.todayCents)} today and create it?`);
+          if (!yes) return 1;
+          ask = { quote: yes };
+          until = c.now() + ENV_CREATE_WAIT_MS;
           continue;
         }
         if ((r.status === 409 && r.body?.error === "dev_env_busy") || ((r.status === 429 || r.status === 503) && r.retryAfterMs !== undefined)) {
@@ -2582,14 +2708,23 @@ export const COMMANDS            = [
           continue;
         }
         if (r.status < 200 || r.status >= 300) throw refusal(r);
-        const v = r.body ?? {};
+        if (r.body?.purchase) {
+          purchase = r.body.purchase;
+          if (!c.json) {
+            c.io.err(purchase.chargedCents === null
+              ? `Bought on quote ${clean(purchase.quote)} (${usdOf(purchase.quotedCents)}); Stripe's invoice${purchase.invoice ? ` ${clean(purchase.invoice)}` : ""} could not be read back.`
+              : `Charged ${usdOf(purchase.chargedCents)} today${purchase.invoice ? ` (${clean(purchase.invoice)})` : ""}; then ${usdOf(purchase.monthlyCents)} a month from ${clean(String(purchase.renewsAt).slice(0, 10))}, before tax, until you delete it.`);
+            if (purchase.matches === false) c.io.err("note: Stripe's invoice differs from the quote; the Platform logged it for an operator.");
+          }
+        }
+        const v = { ...r.body, ...(purchase ? { purchase } : {}) };
         resume = String(v.env ?? "");
         const steps        = v.steps ?? [];
         const done = steps.filter((s) => s.state === "ok").length;
         const failed = steps.find((s) => s.state === "failed");
-        const line = failed ? `${clean(v.env)}: ${clean(failed.step)} failed: ${clean(failed.error)}` : `${clean(v.env)}: ${done} of ${steps.length} steps done`;
-        if (line !== last && !c.json) c.io.err(line);
-        last = line;
+        const progress = failed ? `${clean(v.env)}: ${clean(failed.step)} failed: ${clean(failed.error)}` : `${clean(v.env)}: ${done} of ${steps.length} steps done`;
+        if (progress !== last && !c.json) c.io.err(progress);
+        last = progress;
         if (v.envNote && v.envNote !== lastNote && !c.json) c.io.err(`${clean(v.env)}: secrets: ${clean(v.envNote)}`);
         lastNote = v.envNote ?? "";
         if (v.state === "running") {
@@ -2652,7 +2787,13 @@ export const COMMANDS            = [
       const { app, rest } = await appOf(c, 1);
       const env = envArg(rest[0]);
       const b = await c.api().ok("POST", `/apps/${app}/envs/${env}/open`, has(c.args, "editor") ? { editor: true } : {});
-      print(c, b, () => [clean(b.url), `The link works until ${when(b.expiresAt)}; it opens ${clean(env)} for whoever has it, so do not share it.`]);
+      const appUrl = typeof b.appUrl === "string" ? b.appUrl : "";
+      print(c, b, () => [
+        ...(appUrl ? ["The editor:"] : []),
+        clean(b.url),
+        ...(appUrl ? ["The App itself (the editor's link signs in to the editor only):", clean(appUrl)] : []),
+        `The ${appUrl ? "links work" : "link works"} until ${when(b.expiresAt)}; ${appUrl ? "they open" : "it opens"} ${clean(env)} for whoever has ${appUrl ? "them" : "it"}, so do not share ${appUrl ? "them" : "it"}.`,
+      ]);
       const url = String(b.url ?? "");
       if (!c.json && !has(c.args, "print") && c.io.stdoutIsTty && /^https:\/\/[A-Za-z0-9.-]+(\/|$)/.test(url)) c.io.openUrl(url);
     },
@@ -3314,7 +3455,13 @@ export const COMMANDS            = [
               `  overage:   ${usd(b.overageUsd)} billed${b.capped ? " (capped)" : ""} of ${usd(b.overageOwedUsd)} owed; the cap is reached at ${Number(b.cap.reachedAtEvents).toLocaleString("en-US")} events`,
             ]
           : [`  cap:       none (${clean(b.plan)} has no overage; a weekly fair-use check replaces it)`]),
-        `  estimate:  ${usd(b.estimateUsd)} this month`,
+        ...(b.charges
+          ? [
+              ...(b.charges.devEnvironments ? [`  dev envs:  ${clean(b.charges.devEnvironments.quantity)} extra, ${usd(b.charges.devEnvironments.monthlyUsd)} a month beside the plan`] : []),
+              `  charged:   ${usd(b.charges.chargedUsd)} so far this month`,
+              `  next:      ${b.charges.next ? `${usd(b.charges.next.usd)} on ${clean(String(b.charges.next.at).slice(0, 10))}, as Stripe has it today (this month's overage is added to it)` : "none: the subscription is ending"}`,
+            ]
+          : [`  estimate:  ${usd(b.estimateUsd)} this month${b.billingMode === "external" ? "" : " at list price, before any extra Dev Environment, discount, part-month or tax"}`]),
         `  warnings:  ${(b.noticesSent ?? []).map((n     ) => `${clean(n.scope)} ${clean(n.level)}`).join(", ") || "none sent"}`,
         `  stopped:   ${b.stopped ? `since ${when(b.stopped.since)}: ${clean(b.stopped.reason)}` : "no"}`,
         ...(b.invoiceBilled ? [`  invoice limit: $${clean(b.invoiceBilled.limitUsd)} (${clean(b.invoiceBilled.note)})`] : []),

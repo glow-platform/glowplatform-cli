@@ -4,7 +4,7 @@
 
 It talks to the Platform's API and nothing else. It holds no cloud credential of any kind, only your own Platform session (or a `GLOW_TOKEN`), and every call it makes goes in the Platform's audit log.
 
-> **Heads up:** developer access to Glow Platform is an invite-only preview, and it hasn't opened yet. You can install `glow` today, but signing in only works once we've invited you.
+> **Heads up:** developer access to Glow Platform is an invite-only preview. You can install `glow` today, but signing in only works once we've invited you.
 
 ## Install
 

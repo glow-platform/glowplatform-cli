@@ -1,6 +1,6 @@
 {
   "name": "@glowplatform/cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "glow: the command line for Apps on Glow Platform",
   "license": "MIT",
   "type": "module",
