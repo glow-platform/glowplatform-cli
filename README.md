@@ -96,7 +96,7 @@ glow run status my-app <run id>
 **Billing**
 
 ```sh
-glow billing status my-app          # your plan, this month's events, the overage cap and what happens at it
+glow billing status my-app          # your plan, events and busy hours used, the overage cap and what happens at it
 glow billing card                   # add your Client's card, on Stripe's page (we never see it)
 glow billing portal                 # Stripe's portal: change the card, see your invoices
 ```

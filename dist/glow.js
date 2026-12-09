@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 const SURVEY_ANSWER = 2;
 export const DEFAULT_API = "https://api.glowplatform.app";
 export const SECRET_MAX_BYTES = 64 * 1024;
@@ -113,15 +113,18 @@ async function billingSetup(c     , client        )                {
   c.io.out(`${clean(client)}'s card billing is set up. See each App with glow billing status <app>; change a plan with glow billing plan <app> <plan>.`);
 }
 const usdOf = (cents         ) => `US$${(Number(cents ?? 0) / 100).toFixed(2)}`;
+const moneyOf = (cents         , currency         ) => `${currency === "cad" ? "CA$" : "US$"}${(Number(cents ?? 0) / 100).toFixed(2)}`;
 function quoteText(q     )           {
   const card = q.card ? `card: ${clean(q.card.brand)} ending ${clean(q.card.last4)}` : `payment method: ${q.method && q.method !== "card" ? `${clean(q.method)}, ` : ""}the one on file`;
-  const what = q.addon ? `${q.addon.quantity === 1 ? "An extra Dev Environment" : `${clean(q.addon.quantity)} extra Dev Environments`}` : q.extra ? `An extra App, ${clean(q.extra)}` : `The ${clean(q.plan)} plan${q.from ? ` (from ${clean(q.from)})` : ""}`;
+  const what = q.addon ? `${q.addon.quantity === 1 ? "An extra Dev Environment" : `${clean(q.addon.quantity)} extra Dev Environments`}` : q.extra ? `An extra App, ${clean(q.extra)}` : `The ${clean(q.plan)} plan${q.from ? ` (from ${clean(q.from)})` : ""}${q.contract ? " at its contract price" : ""}`;
+  const usdOf = (cents         ) => moneyOf(cents, q.currency);
   return [
     ...(q.why ? [clean(q.why)] : []),
     `Client: ${clean(q.client)}; ${card}.`,
     `${what}: ${usdOf(q.monthlyCents)} a month${q.addon ? " from the next renewal, before tax" : ""}.`,
     `Charged today: ${usdOf(q.todayCents)}${q.discountCents ? `, after a ${usdOf(q.discountCents)} discount` : ""}${q.balanceCents ? `, ${usdOf(Math.abs(q.balanceCents))} from the Client's balance` : ""}, with ${usdOf(q.taxCents)} tax.`,
     `Next renewal: ${clean(String(q.renewsAt ?? "").slice(0, 10))}.`,
+    ...(q.contract ? [`All usage is included, fixed for ${clean(q.contract.termMonths)} months from today.`] : []),
     `Quote ${clean(q.id)}, good for 30 minutes.`,
   ];
 }
@@ -2202,23 +2205,33 @@ export const COMMANDS            = [
   },
   {
     path: ["client", "pay-link"],
-    usage: "glow client pay-link <client> --app <name> --plan <plan> [--name <billing name> --email <billing email>] | <client> --list | <client> <link-id> --revoke",
+    usage: "glow client pay-link <client> --app <name> --plan <plan> [--price <amount> --currency <usd|cad> [--term <months>]] [--name <billing name> --email <billing email>] | <client> --list | <client> <link-id> --revoke",
     summary: "Operator: a no-login payment link (30 days) where a Client agrees to an App's plan and adds a card; the first release then bills on that agreement",
     group: "Session",
     audience: "operator",
-    flags: ["app", "plan", "name", "email", "list", "revoke"],
+    flags: ["app", "plan", "price", "currency", "term", "name", "email", "list", "revoke"],
     async run(c) {
       const [client, id, ...extra] = c.args.positionals;
-      const shape = "glow client pay-link <client> --app <name> --plan <plan> [--name <billing name> --email <billing email>], or <client> --list, or <client> <link-id> --revoke";
+      const shape = "glow client pay-link <client> --app <name> --plan <plan> [--price <amount> --currency <usd|cad> [--term <months>]] [--name <billing name> --email <billing email>], or <client> --list, or <client> <link-id> --revoke";
       if (!client || extra.length) throw usage(shape);
       if (!/^[a-z][a-z0-9]{2,39}$/.test(client)) throw usage("That is not a Client id.");
       const app = flag(c.args, "app"), plan = flag(c.args, "plan"), name = flag(c.args, "name"), email = flag(c.args, "email");
       const revoke = has(c.args, "revoke"), list = has(c.args, "list");
+      const price = flag(c.args, "price"), currency = flag(c.args, "currency"), term = flag(c.args, "term");
+      if ((list || revoke) && (price !== undefined || currency !== undefined || term !== undefined)) throw usage(shape);
+      let contract                                                                            ;
+      if (price !== undefined || currency !== undefined || term !== undefined) {
+        if (price === undefined || currency === undefined) throw usage("A contract price names both its amount and its currency: --price 249 --currency cad (and --term <months>, 12 unless given).");
+        if (!/^[0-9]{1,5}(\.[0-9]{2})?$/.test(price)) throw usage("--price is the monthly amount before tax, such as 249 or 249.00.");
+        if (currency !== "usd" && currency !== "cad") throw usage("--currency is usd or cad.");
+        if (term !== undefined && !/^[1-9][0-9]?$/.test(term)) throw usage("--term is a number of months, such as 12.");
+        contract = { monthlyCents: Math.round(Number(price) * 100), currency, termMonths: term === undefined ? 12 : Number(term) };
+      }
       if (list) {
         if (app !== undefined || plan !== undefined || revoke || id !== undefined) throw usage(shape);
         const b = await c.api().ok("GET", `/clients/${client}/pay-links`);
         const links        = Array.isArray(b.links) ? b.links : [];
-        print(c, b, () => (links.length ? table([["LINK", "APP", "PLAN", "STATE", "MADE", "EXPIRES"], ...links.map((l) => [clean(l.id), clean(l.app), clean(l.plan), clean(l.state), when(l.createdAt), when(l.expiresAt)])]) : [`${client} has no payment link.`]));
+        print(c, b, () => (links.length ? table([["LINK", "APP", "PLAN", "PRICE", "STATE", "MADE", "EXPIRES"], ...links.map((l) => [clean(l.id), clean(l.app), clean(l.plan), l.monthlyCents === undefined ? "-" : `${moneyOf(l.monthlyCents, l.currency)}${l.contract ? " (contract)" : ""}`, clean(l.state), when(l.createdAt), when(l.expiresAt)])]) : [`${client} has no payment link.`]));
         return;
       }
       if (revoke) {
@@ -2229,15 +2242,18 @@ export const COMMANDS            = [
         return;
       }
       if (!app || !plan || id !== undefined) throw usage(shape);
-      const b = await c.api().ok("POST", `/clients/${client}/pay-links`, { app, plan, ...(name !== undefined ? { name } : {}), ...(email !== undefined ? { email } : {}) });
+      const b = await c.api().ok("POST", `/clients/${client}/pay-links`, { app, plan, ...(contract ? { contract } : {}), ...(name !== undefined ? { name } : {}), ...(email !== undefined ? { email } : {}) });
       const o = b.offer ?? {};
+      if (contract && !o.contract) throw new CliError(`The Platform made payment link ${clean(b.id)} at the plan's list price, not the contract price: it does not know contract prices yet. Revoke it with glow client pay-link ${client} ${clean(b.id)} --revoke.`, 1);
       print(c, b, () => [
-        `Payment link ${clean(b.id)} for ${client}'s App "${clean(o.app)}", the ${clean(o.plan)} plan at US$${(Number(o.monthlyCents) / 100).toFixed(2)} a month plus tax${o.discount ? ` (${clean(o.discount)})` : ""}. It works until ${when(b.expiresAt)}:`,
+        `Payment link ${clean(b.id)} for ${client}'s App "${clean(o.app)}", the ${clean(o.plan)} plan at ${o.contract ? `a contract price of ${moneyOf(o.monthlyCents, o.contract.currency)} a month plus tax, all usage included, fixed for ${clean(o.contract.termMonths)} months` : `US$${(Number(o.monthlyCents) / 100).toFixed(2)} a month plus tax`}${o.discount ? ` (${clean(o.discount)})` : ""}. It works until ${when(b.expiresAt)}:`,
         "",
         `  ${clean(b.url)}`,
         "",
         "Send it by hand to whoever runs the Client's billing: they need no account. It is shown once and cannot be shown again; a new one for the same App revokes this one.",
-        `Then run glow app create "${clean(o.app)}" --client ${client} --plan ${clean(o.plan)}: it waits at the payment step until the card is saved, and the first production release bills on this agreement.`,
+        o.contract
+          ? `Then run glow app create "${clean(o.app)}" --client ${client} --plan ${clean(o.plan)}: it waits at the payment step until the card is saved. The App then releases and serves unbilled. On cutover day, start its billing with glow billing confirm <app>: the first month is charged then, and monthly on that date after.`
+          : `Then run glow app create "${clean(o.app)}" --client ${client} --plan ${clean(o.plan)}: it waits at the payment step until the card is saved, and the first production release bills on this agreement.`,
       ]);
     },
   },
@@ -2427,6 +2443,10 @@ export const COMMANDS            = [
       print(c, r.body, () => [
         `Requested removal of ${clean(r.body.prod)} and Dev ${clean(r.body.dev)}: ${clean(r.body.url)}`,
         "Review the pair and approve that PR's exact head as the requesting operator. Registry files remain until it merges.",
+        `Next, once it merges and before the App leaves the balancer, as the owner (ops/release/CREATED-APPS.md, "Deleting a created App"), from a checkout of main:`,
+        "  ENV=prod ops/monitoring/setup.sh --check   # lists the App's uptime checks and its outside monitor as deletes",
+        "  ENV=prod ops/monitoring/setup.sh           # removes them, so the App's removal does not page as unreachable",
+        "  ENV=prod ops/monitoring/setup.sh --check   # clean",
       ]);
     },
   },
@@ -3437,7 +3457,7 @@ export const COMMANDS            = [
   {
     path: ["billing", "status"],
     usage: "glow billing status [app]",
-    summary: "Plan, this month's events against the allowance, the overage cap and what happens at it",
+    summary: "Plan, webhook events and busy hours against what the plan includes, the cap on extra charges, and a pause and when it ends",
     group: "Billing",
     audience: "developer",
     flags: ["app"],
@@ -3445,27 +3465,62 @@ export const COMMANDS            = [
       const { app } = await appOf(c, 0);
       const b = await c.api().ok("GET", `/apps/${app}/billing`);
       const usd = (n         ) => `$${Number(n ?? 0).toFixed(2)}`;
+      const num = (n         ) => Number(n).toLocaleString("en-US");
+      const events = b.eventsRead === false ? "not available yet" : num(b.events);
+      const day = (d         ) => clean(String(d ?? "")).slice(0, 10);
+      const used = b.busy && b.busy.usedHours !== null ? num(b.busy.usedHours) : "not available yet";
+      const busy = !b.busy
+        ? "not available"
+        : `${used}${b.busy.usedHours === null ? `; ${num(b.busy.allowanceHours)}` : ` of ${num(b.busy.allowanceHours)}`} included this ${b.busy.period === "week" ? `week (Monday ${day(b.busy.from)} to Monday ${day(b.busy.until)}, 00:00 UTC)` : "month"}`;
+      const warning = (n     )         => {
+        const kind = String(n.scope ?? "").split(":")[0];
+        const level = String(n.level ?? "");
+        const pct = /^\d+$/.test(level);
+        if (kind === "busy" && (pct || level === "allowance")) return pct ? `busy hours at ${level}%` : "busy hours: all included hours used";
+        if (kind === "busy-week" && pct) return `this week's busy hours at ${level}%`;
+        if (kind === "app" && level === "allowance") return "events: all included events used";
+        if (kind === "app" && pct) return `overage at ${level}% of the cap`;
+        return kind === "app" ? clean(level) : `${clean(n.scope)} ${clean(level)}`;
+      };
+      const stopped = (s     )         => {
+        if (s.kind !== "compute") return `since ${when(s.since)}: ${clean(s.reason)}`;
+        if (s.backDue) return "it was paused for the week's busy hours and is being brought back";
+        return `${s.confirmed ? `paused since ${when(s.since)}` : "being paused"}: the week's busy hours are used. Back on Monday ${day(s.backAt)} at 00:00 UTC, or within minutes of an upgrade`;
+      };
+      const late = (l     ) => (l.late ? "  (late: on the next invoice)" : "");
+      const overageLines = (l     )           => [
+        `    ${clean(l.period)}  events      ${usd(l.usd)}  ${clean(l.units)} x 100k${late(l)}`,
+        ...(l.busyHours ? [`    ${clean(l.period)}  busy hours  ${usd(l.busyHours.usd)}  ${clean(l.busyHours.units)} h${late(l.busyHours)}`, `    ${clean(l.period)}  total       ${usd(l.totalUsd)}`] : []),
+      ];
       print(c, b, () => [
         `${clean(b.app)}  ${clean(b.plan)}  (client ${clean(b.client)}, ${b.billingMode === "external" ? "invoice-billed" : `Stripe: ${clean(b.subscription ?? "no subscription")}`})`,
         ...(b.confirm ? [`  billing not confirmed: the first release ${clean(b.confirm.sha).slice(0, 12)} holds before traffic for a yes to quote ${clean(b.confirm.quote)}; glow billing confirm ${clean(b.app)}`] : []),
-        `  month:     ${clean(b.month)}  events ${Number(b.events).toLocaleString("en-US")} of ${Number(b.allowance).toLocaleString("en-US")} included  (usage through ${clean(b.usageThrough ?? "-")})`,
+        `  month:     ${clean(b.month)}  events ${events}${b.eventsRead === false ? "; " : " of "}${num(b.allowance)} included  (usage through ${clean(b.usageThrough ?? "-")})`,
+        `  busy hours: ${busy}`,
         ...(b.cap
           ? [
-              `  cap:       ${usd(b.cap.usd)}${b.cap.default ? " (the plan's price, the default)" : ""}; at the cap: ${b.cap.atCap === "stop" ? "the App is paused (Client opted in)" : "keeps serving, unbilled"}`,
-              `  overage:   ${usd(b.overageUsd)} billed${b.capped ? " (capped)" : ""} of ${usd(b.overageOwedUsd)} owed; the cap is reached at ${Number(b.cap.reachedAtEvents).toLocaleString("en-US")} events`,
+              `  cap:       ${b.cap.default ? "not set" : `${usd(b.cap.usd)} a month`} (one cap covers events and busy hours); at the cap: ${b.cap.atCap === "stop" ? "the App is paused (Client opted in)" : "keeps serving, unbilled"}`,
+              b.overageUsd === null ? "  overage:   at the cap; nothing more is charged this month" : `  overage:   ${usd(b.overageUsd)} billed${b.capped ? " (capped)" : ""} of ${usd(b.overageOwedUsd)} owed${b.cap.default || b.cap.reachedAtEvents == null ? "" : `; the cap is reached at ${Number(b.cap.reachedAtEvents).toLocaleString("en-US")} events`}`,
             ]
-          : [`  cap:       none (${clean(b.plan)} has no overage; a weekly fair-use check replaces it)`]),
-        ...(b.charges
+          : b.contract
+            ? [
+                `  contract:  ${moneyOf(b.contract.monthlyCents, b.contract.currency)} a month before tax, fixed for ${clean(b.contract.termMonths)} months from ${clean(String(b.contract.startedAt).slice(0, 10))} to ${clean(String(b.contract.termEnds).slice(0, 10))}`,
+                "  cap:       none (a contract price includes all usage: nothing extra is charged, and the App is never paused for usage)",
+              ]
+            : [`  cap:       none (${clean(b.plan)} has no overage: nothing extra is charged)`]),
+        ...(b.contract
+          ? (b.charges?.next ? [`  next:      on ${clean(String(b.charges.next.at).slice(0, 10))}, the contract price plus tax`] : [])
+          : b.charges
           ? [
               ...(b.charges.devEnvironments ? [`  dev envs:  ${clean(b.charges.devEnvironments.quantity)} extra, ${usd(b.charges.devEnvironments.monthlyUsd)} a month beside the plan`] : []),
               `  charged:   ${usd(b.charges.chargedUsd)} so far this month`,
               `  next:      ${b.charges.next ? `${usd(b.charges.next.usd)} on ${clean(String(b.charges.next.at).slice(0, 10))}, as Stripe has it today (this month's overage is added to it)` : "none: the subscription is ending"}`,
             ]
-          : [`  estimate:  ${usd(b.estimateUsd)} this month${b.billingMode === "external" ? "" : " at list price, before any extra Dev Environment, discount, part-month or tax"}`]),
-        `  warnings:  ${(b.noticesSent ?? []).map((n     ) => `${clean(n.scope)} ${clean(n.level)}`).join(", ") || "none sent"}`,
-        `  stopped:   ${b.stopped ? `since ${when(b.stopped.since)}: ${clean(b.stopped.reason)}` : "no"}`,
+          : [`  estimate:  ${b.estimateUsd === null ? "not shown once the overage is at the cap" : `${usd(b.estimateUsd)} this month${b.billingMode === "external" ? "" : " at list price, before any extra Dev Environment, discount, part-month or tax"}`}`]),
+        `  warnings:  ${(b.noticesSent ?? []).map(warning).join(", ") || "none sent"}`,
+        `  stopped:   ${b.stopped ? stopped(b.stopped) : "no"}`,
         ...(b.invoiceBilled ? [`  invoice limit: $${clean(b.invoiceBilled.limitUsd)} (${clean(b.invoiceBilled.note)})`] : []),
-        ...((b.lastOverageLines ?? []).length ? ["  overage lines:", ...b.lastOverageLines.map((l     ) => `    ${clean(l.period)}  ${usd(l.usd)}  ${clean(l.units)} x 100k${l.late ? "  (late: on the next invoice)" : ""}`)] : []),
+        ...((b.lastOverageLines ?? []).length ? ["  overage lines:", ...b.lastOverageLines.flatMap(overageLines)] : []),
         ...((b.refunds ?? []).length
           ? ["  refunds:", ...b.refunds.map((r     ) => `    ${when(r.at)}  ${usd(r.usd)} (tax ${usd(r.taxUsd)})  ${clean(r.mode)}  ${clean(r.invoice)}  ${clean(r.refund)}  ${r.outsidePlatform ? "made outside the Platform (Dashboard)" : `by ${clean(r.operator ?? "-")}: ${clean(r.reason)}`}`)]
           : []),
@@ -3475,8 +3530,8 @@ export const COMMANDS            = [
   },
   {
     path: ["billing", "set"],
-    usage: "glow billing set [app] [--cap <usd 0-1000|default>] [--at-cap keep-serving|stop [--accept-webhook-loss]]",
-    summary: "Apply a Client's emailed cap change (maintainer); opting into the stop needs --accept-webhook-loss",
+    usage: "glow billing set [app] [--cap <usd|default>] [--at-cap keep-serving|stop [--accept-webhook-loss]]",
+    summary: "Set the monthly cap on extra events and busy hours together, in whole US dollars (maintainer); opting into the stop needs --accept-webhook-loss",
     group: "Billing",
     audience: "developer",
     flags: ["app", "cap", "at-cap", "accept-webhook-loss"],
@@ -3486,8 +3541,8 @@ export const COMMANDS            = [
       const cap = flag(c.args, "cap");
       if (cap !== undefined) {
         if (cap === "default") body.cap = "default";
-        else if (/^(0|[1-9][0-9]{0,3})$/.test(cap) && Number(cap) <= 1000) body.cap = Number(cap);
-        else throw usage("--cap is a whole number of US dollars from 0 to 1000, or default.");
+        else if (/^(0|[1-9][0-9]{0,5})$/.test(cap)) body.cap = Number(cap);
+        else throw usage("--cap is a whole number of US dollars (0 or more), or default.");
       }
       const atCap = flag(c.args, "at-cap");
       if (atCap !== undefined) {
@@ -3643,11 +3698,11 @@ export const COMMANDS            = [
       const [app, ...extra] = c.args.positionals;
       if (!app || extra.length) throw usage("glow billing confirm <app> [--yes <quote id>]: name the App.");
       if (!APP_ARG.test(app)) throw usage(`${clean(app)} is not an App id.`);
-      const quote = await yesTo(c, `glow billing confirm ${app}`, async () => (await c.api().ok("POST", `/apps/${app}/billing/confirm`, {})).quote, (q) => `Open ${clean(app)}'s subscription and pay ${usdOf(q.todayCents)} today?`);
+      const quote = await yesTo(c, `glow billing confirm ${app}`, async () => (await c.api().ok("POST", `/apps/${app}/billing/confirm`, {})).quote, (q) => `${q.contract ? "Start" : "Open"} ${clean(app)}'s ${q.contract ? "contract billing" : "subscription"} and ${q.contract ? "charge" : "pay"} ${moneyOf(q.todayCents, q.currency)} today?`);
       if (!quote) return;
       const b = await c.api().ok("POST", `/apps/${app}/billing/confirm`, { quote });
       print(c, b, () => [
-        `${clean(app)}: subscription ${clean(b.subscription)} is ${clean(b.status)}; ${usdOf(b.chargedCents)} charged today${b.invoice ? ` (${clean(b.invoice)})` : ""}.`,
+        `${clean(app)}: subscription ${clean(b.subscription)} is ${clean(b.status)}; ${moneyOf(b.chargedCents, b.quote?.currency)} charged today${b.invoice ? ` (${clean(b.invoice)})` : ""}.`,
         ...(b.matches === false ? ["note: Stripe's invoice differs from the quote; the Platform logged it for an operator."] : []),
         `A first release held for this goes ahead by itself; watch it with glow releases ${clean(app)}.`,
       ]);
@@ -4048,7 +4103,7 @@ export const MCP_TOOLS            = [
   { name: "previews", path: ["previews"], flags: {}, description: "The App's pull-request previews and their state; it does not open or share one (glow previews)." },
   { name: "run_status", path: ["run", "status"], flags: {}, id: "run", description: "Whether a one-off `glow run` finished (glow run status). It does not wait. isError is true for a failed run, even when the read succeeded." },
   { name: "env_status", path: ["env", "status"], flags: {}, id: "release", description: "Where a config release (env or secrets) is: names and state only, never values (glow env status). It does not wait. isError is true for a failed or refused release, even when the read succeeded." },
-  { name: "billing_status", path: ["billing", "status"], flags: {}, description: "Plan, this month's events against the allowance and the overage cap, if the signed-in person may read billing (glow billing status)." },
+  { name: "billing_status", path: ["billing", "status"], flags: {}, description: "Plan, this month's webhook events and busy hours (Starter: this week's) against what the plan includes, the overage cap, and a pause and when it ends, if the signed-in person may read billing (glow billing status)." },
 ];
 function mcpSchema(t         ) {
   const properties                          = { app: { type: "string", description: APP_PROP } };
