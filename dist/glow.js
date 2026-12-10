@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 const SURVEY_ANSWER = 2;
 export const DEFAULT_API = "https://api.glowplatform.app";
 export const SECRET_MAX_BYTES = 64 * 1024;
@@ -146,7 +146,8 @@ async function yesTo(c     , line        , ask                    , question    
   }
   return String(q.id);
 }
-const BOOLEAN = new Set(["confirm-addon", "yes", "once", "json", "wait", "print", "editor", "help", "version", "operator", "shopify", "rw", "accept-webhook-loss", "offline", "no-migrate", "no-shopify", "invite", "new-client", "revoke", "clients-own", "agency", "pre", "post", "app-deleted", "no-app", "no-store", "files", "now", "external", "card", "list", "dry-run", "full", "unused", "with-extras", "client-asked", "restart"]);
+export const PLATFORM_TERMS = Object.freeze({ version: "2026-12-10", url: "https://glowplatform.app/terms" });
+const BOOLEAN = new Set(["agree-terms", "confirm-addon", "yes", "once", "json", "wait", "print", "editor", "help", "version", "operator", "shopify", "rw", "accept-webhook-loss", "offline", "no-migrate", "no-shopify", "invite", "new-client", "revoke", "clients-own", "agency", "pre", "post", "app-deleted", "no-app", "no-store", "files", "now", "external", "card", "list", "dry-run", "full", "unused", "with-extras", "client-asked", "restart"]);
 const QUOTE_ARG = /^q_[A-Za-z0-9]{20}$/;
 const ALIASES                         = { a: "app", h: "help", v: "version", m: "message" };
 export function parseArgs(argv          )       {
@@ -2304,15 +2305,24 @@ export const COMMANDS            = [
   },
   {
     path: ["invite", "accept"],
-    usage: "glow invite accept <code>",
-    summary: "Accept an invitation to the developer preview, signed in as the GitHub account it names",
+    usage: "glow invite accept <code> [--agree-terms]",
+    summary: "Accept an invitation to the developer preview, signed in as the GitHub account it names, agreeing to the Glow Platform terms of service",
     group: "Session",
     audience: "developer",
-    flags: [],
+    flags: ["agree-terms"],
     async run(c) {
       const [code, ...extra] = c.args.positionals;
-      if (!code || extra.length) throw usage("glow invite accept <code>, with the code you were sent (glowi_...).");
-      const b = await c.api().ok("POST", "/invitations/accept", { code });
+      if (!code || extra.length) throw usage("glow invite accept <code> [--agree-terms], with the code you were sent (glowi_...).");
+      if (!has(c.args, "agree-terms")) {
+        const read = `Accepting means you agree to the Glow Platform terms of service: ${PLATFORM_TERMS.url}`;
+        if (!c.io.stdinIsTty || c.json) {
+          throw usage(`${read}. Read them, then run glow invite accept <code> --agree-terms. Nothing was changed.`);
+        }
+        c.io.err(`${read} (version ${PLATFORM_TERMS.version}).`);
+        const a = (await (c.io.ask ? c.io.ask("I have read and agree to the Glow Platform terms of service (y/N) ") : c.io.prompt("I have read and agree to the Glow Platform terms of service (y/N) "))).trim().toLowerCase();
+        if (a !== "y" && a !== "yes") throw new CliError("The invitation was not accepted: it needs your agreement to the terms of service. Nothing was changed.", 1);
+      }
+      const b = await c.api().ok("POST", "/invitations/accept", { code, terms: PLATFORM_TERMS.version });
       print(c, b, () => [
         `You may now create Apps for ${clean(b.client)}: ${clean(b.apps)} of ${clean(b.cap)} made so far.`,
         ...(Array.isArray(b.ended) && b.ended.length

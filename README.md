@@ -39,9 +39,11 @@ We save the session in `credentials.json` in glow's config folder, readable only
 Once we've invited you, you'll get a code from us. Accept it, then create your App:
 
 ```sh
-glow invite accept <code>           # once, signed in as the GitHub account the invitation names
+glow invite accept <code>           # once, signed in as the GitHub account the invitation names; asks you to agree to the terms of service
 glow app create "My App"            # your App and its Dev App; run it again to pick up where it stopped
 ```
+
+Accepting is agreeing to the Glow Platform terms of service: `glow invite accept` shows their link and asks in a terminal; elsewhere add `--agree-terms` once you have read them.
 
 `glow app create` takes you through each step and opens each page for you (`--print` only prints them): linking your Shopify Partner organization, adding a card on Stripe's page, and an empty repository with the Glow Platform GitHub app installed (`glow app link <owner/repo>` does that step on its own). `--plan starter|standard|business` picks the plan, and `--client <client>` picks the Client if you create Apps for more than one.
 
