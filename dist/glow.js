@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 const SURVEY_ANSWER = 2;
 export const DEFAULT_API = "https://api.glowplatform.app";
 export const SECRET_MAX_BYTES = 64 * 1024;
@@ -116,12 +116,12 @@ const usdOf = (cents         ) => `US$${(Number(cents ?? 0) / 100).toFixed(2)}`;
 const moneyOf = (cents         , currency         ) => `${currency === "cad" ? "CA$" : "US$"}${(Number(cents ?? 0) / 100).toFixed(2)}`;
 function quoteText(q     )           {
   const card = q.card ? `card: ${clean(q.card.brand)} ending ${clean(q.card.last4)}` : `payment method: ${q.method && q.method !== "card" ? `${clean(q.method)}, ` : ""}the one on file`;
-  const what = q.addon ? `${q.addon.quantity === 1 ? "An extra Dev Environment" : `${clean(q.addon.quantity)} extra Dev Environments`}` : q.extra ? `An extra App, ${clean(q.extra)}` : `The ${clean(q.plan)} plan${q.from ? ` (from ${clean(q.from)})` : ""}${q.contract ? " at its contract price" : ""}`;
+  const what = q.addon ? `${q.addon.quantity === 1 ? "An extra Dev Environment" : `${clean(q.addon.quantity)} extra Dev Environments`}` : q.worker ? "The always-awake job worker, on top of the Standard plan" : q.extra ? `An extra App, ${clean(q.extra)}` : `The ${clean(q.plan)} plan${q.from ? ` (from ${clean(q.from)})` : ""}${q.contract ? " at its contract price" : ""}`;
   const usdOf = (cents         ) => moneyOf(cents, q.currency);
   return [
     ...(q.why ? [clean(q.why)] : []),
     `Client: ${clean(q.client)}; ${card}.`,
-    `${what}: ${usdOf(q.monthlyCents)} a month${q.addon ? " from the next renewal, before tax" : ""}.`,
+    `${what}: ${usdOf(q.monthlyCents)} a month${q.addon || q.worker ? " from the next renewal, before tax" : ""}.`,
     `Charged today: ${usdOf(q.todayCents)}${q.discountCents ? `, after a ${usdOf(q.discountCents)} discount` : ""}${q.balanceCents ? `, ${usdOf(Math.abs(q.balanceCents))} from the Client's balance` : ""}, with ${usdOf(q.taxCents)} tax.`,
     `Next renewal: ${clean(String(q.renewsAt ?? "").slice(0, 10))}.`,
     ...(q.contract ? [`All usage is included, fixed for ${clean(q.contract.termMonths)} months from today.`] : []),
@@ -147,7 +147,7 @@ async function yesTo(c     , line        , ask                    , question    
   return String(q.id);
 }
 export const PLATFORM_TERMS = Object.freeze({ version: "2026-12-10", url: "https://glowplatform.app/terms" });
-const BOOLEAN = new Set(["agree-terms", "confirm-addon", "yes", "once", "json", "wait", "print", "editor", "help", "version", "operator", "shopify", "rw", "accept-webhook-loss", "offline", "no-migrate", "no-shopify", "invite", "new-client", "revoke", "clients-own", "agency", "pre", "post", "app-deleted", "no-app", "no-store", "files", "now", "external", "card", "list", "dry-run", "full", "unused", "with-extras", "client-asked", "restart"]);
+const BOOLEAN = new Set(["agree-terms", "confirm-addon", "yes", "once", "json", "wait", "print", "editor", "help", "version", "operator", "shopify", "rw", "accept-webhook-loss", "offline", "no-migrate", "no-shopify", "invite", "new-client", "revoke", "clients-own", "agency", "pre", "post", "app-deleted", "no-app", "no-store", "files", "now", "external", "card", "list", "dry-run", "full", "unused", "with-extras", "client-asked", "restart", "proven"]);
 const QUOTE_ARG = /^q_[A-Za-z0-9]{20}$/;
 const ALIASES                         = { a: "app", h: "help", v: "version", m: "message" };
 export function parseArgs(argv          )       {
@@ -466,6 +466,17 @@ async function started(c     , app        , b     )                         {
 function prArg(v                    )         {
   if (!v || !/^[1-9][0-9]{0,6}$/.test(v)) throw usage("Name the pull request by its number, such as 7.");
   return v;
+}
+async function domainArgs(c     , verb        )                                         {
+  const { app, rest } = await appOf(c, 1);
+  if (rest.length !== 1 || !rest[0].includes(".")) throw usage(`glow domains ${verb} [app] <host>, with a host like shop.example.com.`);
+  return { app, host: rest[0] };
+}
+const DOMAIN_STATE                         = { requested: "requested", record1: "waiting for record 1", certificate: "certificate issued", attached: "ready for record 2", removing: "being removed", failed: "not set up" };
+const domainState = (b     )         => DOMAIN_STATE[b.state] ?? clean(b.state);
+function domainLines(b     )           {
+  const record = (n        , r     ) => (r ? [`record ${n}:  ${clean(r.name)}  ${clean(r.type)}  ${clean(r.value)}`] : []);
+  return [`state:     ${domainState(b)}`, ...record(1, b.record1), ...record(2, b.record2), clean(b.message)];
 }
 function print(c     , body         , human                )       {
   if (c.json) c.io.out(jsonOut(body));
@@ -1756,6 +1767,10 @@ export const COMMANDS            = [
         `Stored the Glow Intel credential for ${clean(b.organization.name)} under ${client}'s Partner Link, tested against ${clean(b.app)} (${clean(b.appName)}).`,
         b.hasEvents ? "The Partner API answered with that App's events." : "The Partner API answered, but that App has no events yet.",
         "It does not depend on the link's sign-in: a lapsed link leaves it working. Run this again to replace it.",
+        ...(b.intelHandover === "handed" ? ["Glow Intel has the new token for the Client's workspace."]
+          : b.intelHandover === "due" ? ["Glow Intel could not be given the new token now: run glow intel on for one of the Client's Apps to hand it over."]
+          : b.intelHandover === "other_org" ? ["The Client's Glow Intel workspace reads another Partner organization, so this token was not handed to it (a Client with Apps in two Partner organizations is not supported yet)."]
+          : []),
       ]);
     },
   },
@@ -2356,6 +2371,13 @@ export const COMMANDS            = [
         const v = flag(c.args, k);
         if (v !== undefined) body[k] = v;
       }
+      const quote = (s        ) => /^[a-zA-Z0-9_./:@=-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
+      const resumeArgs = ["glow", "app", "create", name];
+      for (const k of ["client", "plan", "files", "no-shopify", "repo", "organization", "email", "print"]) {
+        if (has(c.args, k)) resumeArgs.push(`--${k}`, ...(["files", "no-shopify", "print"].includes(k) ? [] : [flag(c.args, k) ]));
+      }
+      resumeArgs.push("--api", c.base);
+      const resume = `Resume: ${resumeArgs.map(quote).join(" ")}`;
       const api = c.api();
       const until = c.now() + CREATE_WAIT_MS;
       const opened = new Set        ();
@@ -2374,10 +2396,10 @@ export const COMMANDS            = [
             continue;
           }
           if (c.json) c.io.out(jsonOut({ status: "failed", step: "unreachable", message: error.message }));
-          throw new CliError(`${error.message} glow app create did not finish: the run is kept on the Platform, so run the same glow app create again to carry on from where it stopped.`);
+          throw new CliError(`${error.message} glow app create did not finish: the run is kept on the Platform. ${resume}`);
         }
         if ((r.status === 409 && r.body?.error === "create_busy") || ((r.status === 429 || r.status === 503) && r.retryAfterMs !== undefined)) {
-          if (c.now() > until) throw refusal(r);
+          if (c.now() > until) throw new CliError(`${refusal(r).message} ${resume}`);
           await sleepFor(c.sleep, Math.max(1000, r.retryAfterMs ?? 3000));
           continue;
         }
@@ -2390,7 +2412,9 @@ export const COMMANDS            = [
         follow = true;
         const w = v.waiting ?? null;
         const url = w?.page ? `${c.base}${w.page}` : (w?.url ?? "");
-        const line = `${clean(v.step)}: ${clean(v.message)}`;
+        const step = v.status === "running" && Array.isArray(v.steps)
+          ? v.steps.find((s     ) => s.state !== "ok")?.step ?? v.step : v.step;
+        const line = `${clean(step)}: ${v.status === "running" ? `Working on ${clean(step)}.` : clean(v.message)}`;
         if (!c.json && line !== last) {
           c.io.err(line);
           if (url && w?.kind !== "client_card") c.io.err(`  ${clean(url)}`);
@@ -2425,12 +2449,12 @@ export const COMMANDS            = [
         const expired = typeof w?.expiresAt === "string" && Date.parse(w.expiresAt) <= c.now();
         if (v.status === "failed" || (v.status === "waiting" && (!FOLLOWED.has(w?.kind) || expired || (c.json && ON_A_PERSON.has(w?.kind))))) {
           if (c.json) c.io.out(jsonOut(v));
-          else c.io.err(`${expired ? "The page has expired. " : ""}Stopped at ${clean(v.step)}. Run the same glow app create again to resume from there.`);
+          else c.io.err(`${expired ? "The page has expired. " : ""}Stopped at ${clean(step)}. ${resume}`);
           return 1;
         }
         if (c.now() > until) {
           if (c.json) c.io.out(jsonOut(v));
-          throw new CliError(`glow app create is still at ${clean(v.step)} after ${CREATE_WAIT_MS / 60_000} minutes. Run it again to carry on following it.`);
+          throw new CliError(`glow app create is still at ${clean(step)} after ${CREATE_WAIT_MS / 60_000} minutes. ${resume}`);
         }
         if (v.status === "waiting") await sleepFor(c.sleep, CREATE_POLL_MS);
       }
@@ -2457,6 +2481,64 @@ export const COMMANDS            = [
         "  ENV=prod ops/monitoring/setup.sh --check   # lists the App's uptime checks and its outside monitor as deletes",
         "  ENV=prod ops/monitoring/setup.sh           # removes them, so the App's removal does not page as unreachable",
         "  ENV=prod ops/monitoring/setup.sh --check   # clean",
+      ]);
+    },
+  },
+  {
+    path: ["intel", "record"],
+    usage: "glow intel record <app> --workspace <id> --email <address>",
+    summary: "Operator: record which Glow Intel workspace, and which one Intel user, an App's Glow Intel was set up with by hand",
+    group: "Session",
+    audience: "operator",
+    flags: ["workspace", "email"],
+    async run(c) {
+      const u = "glow intel record <app> --workspace <id> --email <address>, with the App's id, the Glow Intel workspace's id and its one user's email address.";
+      const [id, ...extra] = c.args.positionals;
+      if (!id || extra.length) throw usage(u);
+      if (!/^[a-z][a-z0-9]{2,19}$/.test(id)) throw usage("That is not an App id.");
+      const workspace = flag(c.args, "workspace");
+      const email = flag(c.args, "email");
+      if (!workspace || !email) throw usage(u);
+      const b = await c.api().ok("POST", `/apps/${id}/intel/record`, { workspace, email });
+      print(c, b, () => [
+        b.created ? `Recorded: Client ${clean(b.client)} has Glow Intel workspace ${clean(b.workspace)}, user ${clean(b.email)}.` : b.changed ? `Recorded: ${clean(b.app)} joins Client ${clean(b.client)}'s Glow Intel workspace ${clean(b.workspace)}.` : `${clean(b.app)} was recorded with that workspace and user already; nothing changed.`,
+        `The Client's Apps on it: ${(Array.isArray(b.apps) ? b.apps : []).map(clean).join(", ") || "-"}.`,
+        "Nothing was sent to Glow Intel. When the last of the Client's Apps with Glow Intel goes off in the registry, the workspace is suspended at once and its data is deleted 30 days later; switching one back on inside the 30 days cancels that.",
+      ]);
+    },
+  },
+  {
+    path: ["intel", "on"],
+    usage: "glow intel on <app> --email <address> [--partner-app <number>]",
+    summary: "Operator: turn Glow Intel on for an App's Client: the workspace and its one user, the Partner API token, the App, and the user's sign-in",
+    group: "Session",
+    audience: "operator",
+    flags: ["email", "partner-app"],
+    async run(c) {
+      const u = "glow intel on <app> --email <address> [--partner-app <number>], with the App's id and the one Glow Intel user's email address. --partner-app is the App's Partner App id when it is not the one stored with glow link intel.";
+      const [id, ...extra] = c.args.positionals;
+      if (!id || extra.length) throw usage(u);
+      if (!/^[a-z][a-z0-9]{2,19}$/.test(id)) throw usage("That is not an App id.");
+      const email = flag(c.args, "email");
+      const partnerApp = flag(c.args, "partner-app");
+      if (!email) throw usage(u);
+      if (partnerApp !== undefined && !/^[0-9]{1,20}$/.test(partnerApp)) throw usage("--partner-app is the number in the App's Partner Dashboard address (.../apps/<number>).");
+      const b = await c.api().ok("POST", `/apps/${id}/intel/on`, { email, ...(partnerApp ? { partnerApp } : {}) });
+      const s = b.steps ?? {};
+      const access =
+        s.access === "added" ? `added ${clean(b.email)} to the Access policy`
+        : s.access === "already" ? `${clean(b.email)} was on the Access policy already`
+        : s.access === "kept" || s.access === "unchanged" ? "the Access policy needed no change"
+        : s.access === "manual" ? "the Access policy is a step by hand (below)"
+        : `the Access policy edit failed (${clean(b.accessError ?? "unknown")}); the rest is done, so running this again retries only that`;
+      print(c, b, () => [
+        `Glow Intel is on for Client ${clean(b.client)} (${clean(b.glowIntel)}): workspace ${clean(b.workspace)} ${s.workspace === "created" ? "made" : "found"}${s.resumed ? " and resumed" : ""}, user ${clean(b.email)}.`,
+        ...(s.switchedOn ? ["It had been switched off: it is on again and its deletion is cancelled."] : []),
+        ...(s.reattached ? [`${clean(b.app)} had been switched off on its own: it is attached again and its deletion is cancelled.`] : []),
+        `Partner API token ${s.token === "replaced" ? "handed over again" : "handed over"}; Apps on the workspace: ${(Array.isArray(s.attached) ? s.attached : []).map(clean).join(", ") || "-"}; ${access}.`,
+        ...(b.manualStep ? ["", "By hand:", `  ${clean(b.manualStep)}`] : []),
+        "",
+        `${clean(b.email)} signs in to Glow Intel with a one-time code sent to that address.`,
       ]);
     },
   },
@@ -3197,6 +3279,63 @@ export const COMMANDS            = [
     },
   },
   {
+    path: ["domains", "add"],
+    usage: "glow domains add [app] <host>",
+    summary: "Ask for a domain of your own on the App, like shop.example.com (maintainer). Nothing moves until you make the DNS records it shows you",
+    group: "Configure",
+    audience: "developer",
+    flags: ["app"],
+    async run(c) {
+      const { app, host } = await domainArgs(c, "add");
+      const b = await c.api().ok("POST", `/apps/${app}/domains`, { host });
+      print(c, b, () => [b.added ? `Asked for ${clean(b.host)} on ${clean(b.app)}.` : `${clean(b.app)} has already asked for ${clean(b.host)}.`, ...domainLines(b)]);
+    },
+  },
+  {
+    path: ["domains", "status"],
+    usage: "glow domains status [app] <host>",
+    summary: "Where a domain is, and the DNS record to make next",
+    group: "Configure",
+    audience: "developer",
+    flags: ["app"],
+    async run(c) {
+      const { app, host } = await domainArgs(c, "status");
+      const b = await c.api().ok("GET", `/apps/${app}/domains/${encodeURIComponent(host)}`);
+      print(c, b, () => [`${clean(b.host)} on ${clean(b.app)}`, ...domainLines(b)]);
+    },
+  },
+  {
+    path: ["domains", "list"],
+    usage: "glow domains list [app]",
+    summary: "The domains asked for on the App, and where each one is",
+    group: "Configure",
+    audience: "developer",
+    flags: ["app"],
+    async run(c) {
+      const { app, rest } = await appOf(c, 0);
+      if (rest.length) throw usage("glow domains list [app]");
+      const b = await c.api().ok("GET", `/apps/${app}/domains`);
+      print(c, b, () =>
+        b.domains.length
+          ? [...b.domains.map((d     ) => `${clean(d.host)}  ${domainState(d)}`), `glow domains status ${clean(b.app)} <host> says what to do next.`]
+          : [`No domain has been asked for on ${clean(b.app)} with glow domains add. One that we set up for you is not listed here.`],
+      );
+    },
+  },
+  {
+    path: ["domains", "remove"],
+    usage: "glow domains remove [app] <host> [--proven]",
+    summary: "Ask for a domain to be taken off the App, which frees its place (maintainer). Point its DNS elsewhere first: we keep serving it until you do. --proven for one whose record 1 or certificate is in place",
+    group: "Configure",
+    audience: "developer",
+    flags: ["app", "proven"],
+    async run(c) {
+      const { app, host } = await domainArgs(c, "remove");
+      const b = await c.api().ok("POST", `/apps/${app}/domains/${encodeURIComponent(host)}/remove`, has(c.args, "proven") ? { proven: true } : undefined);
+      print(c, b, () => [b.asked ? `Asked for ${clean(b.host)} to be removed from ${clean(b.app)}.` : `The removal of ${clean(b.host)} from ${clean(b.app)} was already asked for.`, ...domainLines(b)]);
+    },
+  },
+  {
     path: ["secrets", "set"],
     usage: "glow secrets set [app] NAME [--from-file <path>] [--wait]   (the value comes from stdin, the file, or a hidden prompt)",
     summary: "Store a secret in Secret Manager and release it: a gated release (maintainer)",
@@ -3748,6 +3887,46 @@ export const COMMANDS            = [
               : `${clean(b.app)}: upgraded from ${clean(b.from)} to ${clean(b.to)} now; the prorated difference was invoiced and charged${b.invoice ? ` (${clean(b.invoice)})` : ""}.`
             : `${clean(b.app)}: moves from ${clean(b.from)} to ${clean(b.to)} at the end of this billing month; nothing is charged now.`,
         ...(b.registryPlan && b.registryPlan !== b.to ? [`note: ${clean(b.app)} still runs as ${clean(b.registryPlan)} (the registry's plan); this changed only what it is billed.`] : []),
+        ...(b.synced === false ? ["note: the Platform's billing record has not taken Stripe's answer yet; the webhook brings it in. Check with glow billing status."] : []),
+      ]);
+    },
+  },
+  {
+    path: ["billing", "worker"],
+    usage: "glow billing worker <app> <on|off> [--yes <quote id>]",
+    summary: "The always-awake job worker, a US$49 a month add-on on Standard: on shows Stripe's quote and is charged now (prorated) only on a yes; off ends it at the end of the billing month",
+    group: "Billing",
+    audience: "developer",
+    flags: ["yes", "yes-quote"],
+    async run(c) {
+      const [app, state, ...extra] = c.args.positionals;
+      if (!app || !state || extra.length) throw usage("glow billing worker <app> <on|off> [--yes <quote id>]");
+      if (!APP_ARG.test(app)) throw usage(`${clean(app)} is not an App id.`);
+      if (state !== "on" && state !== "off") throw usage("The always-awake worker is on or off.");
+      const on = state === "on";
+      if (!on && (has(c.args, "yes") || flag(c.args, "yes-quote"))) throw usage("Ending the always-awake worker charges nothing, so it takes no --yes.");
+      if (has(c.args, "yes") && !flag(c.args, "yes-quote")) throw usage(`--yes takes the quote's id (q_...), the one glow billing worker ${app} on shows: a bare --yes is not a yes to a price.`);
+      const given = flag(c.args, "yes-quote");
+      let b = given ? null : await c.api().ok("POST", `/apps/${app}/billing/worker`, { on });
+      if (!b || b.confirmed === false) {
+        const first = b;
+        const quote = await yesTo(c, `glow billing worker ${app} on`, async () => first .quote, (q) => `Add the always-awake worker to ${clean(app)} for ${moneyOf(q.monthlyCents, q.currency)} a month, and pay ${moneyOf(q.todayCents, q.currency)} today?`);
+        if (!quote) return;
+        b = await c.api().ok("POST", `/apps/${app}/billing/worker`, { on, quote });
+      }
+      print(c, b, () => [
+        b.kind === "added"
+          ? `${clean(b.app)}: the always-awake worker is added; ${moneyOf(b.chargedCents, b.quote?.currency)} charged today${b.invoice ? ` (${clean(b.invoice)})` : ""}. Its next release moves its jobs onto its worker.`
+          : b.kind === "kept"
+            ? `${clean(b.app)}: the always-awake worker stays; its end is called off, and nothing is charged.`
+            : b.kind === "removing"
+              ? `${clean(b.app)}: the always-awake worker ends ${b.endsAt ? `on ${clean(String(b.endsAt).slice(0, 10))}, ` : ""}at the end of this billing month; nothing is charged now. Its jobs then run in the web process.`
+              : b.kind === "superseded"
+                ? `${clean(b.app)}: a pending change to the subscription finished first; nothing changed. Check with glow billing status ${clean(b.app)}.`
+                : on
+                  ? `${clean(b.app)} already has the always-awake worker; nothing changed.`
+                  : `${clean(b.app)} has no always-awake worker to end; nothing changed.`,
+        ...(b.matches === false ? ["note: Stripe's invoice differs from the quote; the Platform logged it for an operator."] : []),
         ...(b.synced === false ? ["note: the Platform's billing record has not taken Stripe's answer yet; the webhook brings it in. Check with glow billing status."] : []),
       ]);
     },
