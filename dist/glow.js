@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-import { chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, watch, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, watch, writeFileSync, writeSync } from "node:fs";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { homedir, hostname, userInfo } from "node:os";
 import { createInterface } from "node:readline";
+import { isatty } from "node:tty";
 import { dirname, isAbsolute, join } from "node:path";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-export const VERSION = "0.5.0";
+export const VERSION = "0.5.1";
 const SURVEY_ANSWER = 2;
 export const DEFAULT_API = "https://api.glowplatform.app";
 export const SECRET_MAX_BYTES = 64 * 1024;
@@ -27,6 +28,32 @@ export function clean(s         )         {
 }
 export function jsonOut(v         )         {
   return JSON.stringify(v, null, 2).replace(/[\u007f-\u009f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+function stopLines(b     )           {
+  const s = b.appStop;
+  const h = b.appHold;
+  const m = b.moveHold;
+  const move = m?.held ? [`  Schedules held since ${m.heldAt ? when(m.heldAt) : "an unrecorded time"} by a Move`]
+    : m?.held === null ? ["  Move schedule hold unknown"] : [];
+  if (s?.stopped === null || h?.held === null) return [...move, "  stop/hold: unknown, the kill switch could not be read"];
+  return [
+    ...move,
+    ...(s?.stopped ? [`  stopped:   since ${s.at ? when(s.at) : "an unrecorded time"}: ${s.reason ? clean(s.reason) : "no reason recorded"}; it is closed until its kill switch resumes it`] : []),
+    ...(h?.held ? [`  held:      since ${h.heldAt ? when(h.heldAt) : "an unrecorded time"}: ${h.reason ? clean(h.reason) : "no reason recorded"}; its jobs and pools sleep, its traffic is on, and glow unlock wakes it`] : []),
+  ];
+}
+function shopifyUnfinished(r     )                {
+  const s = r?.shopify;
+  if (!s || s.finished !== false || r.state === "running" || r.state === "pending") return null;
+  const why = s.state === "failed" ? `failed${s.code ? ` (${clean(s.code)})` : ""}` : clean(s.state);
+  return `SHOPIFY NOT RELEASED: ${why}${s.reason ? `: ${clean(s.reason).replace(/\s+/g, " ").trim()}` : ""}`;
+}
+function lockLine(b     , app        )                {
+  const l = b.lock ?? b.pin;
+  if (!l) return null;
+  const on = l.revision ? ` ${l.reason ? "on" : "to"} ${clean(l.revision)}` : "";
+  const needs = l.requires === "maintainer" ? " (needs a maintainer)" : "";
+  return `${l.reason ? "locked" : "pinned"}${on} by ${clean(l.by)} at ${when(l.at)}${l.reason ? `: "${clean(l.reason)}"` : ""}; releases wait for ${clean(b.lock?.unlock ?? `glow unpin ${app}`)}${needs}`;
 }
 function table(rows            )           {
   const w = rows[0]?.map((_, i) => Math.max(...rows.map((r) => (r[i] ?? "").length))) ?? [];
@@ -146,8 +173,8 @@ async function yesTo(c     , line        , ask                    , question    
   }
   return String(q.id);
 }
-export const PLATFORM_TERMS = Object.freeze({ version: "2026-12-10", url: "https://glowplatform.app/terms" });
-const BOOLEAN = new Set(["agree-terms", "confirm-addon", "yes", "once", "json", "wait", "print", "editor", "help", "version", "operator", "shopify", "rw", "accept-webhook-loss", "offline", "no-migrate", "no-shopify", "invite", "new-client", "revoke", "clients-own", "agency", "pre", "post", "app-deleted", "no-app", "no-store", "files", "now", "external", "card", "list", "dry-run", "full", "unused", "with-extras", "client-asked", "restart", "proven"]);
+export const PLATFORM_TERMS = Object.freeze({ version: "2026-12-21", url: "https://glowplatform.app/terms" });
+const BOOLEAN = new Set(["agent", "agree-terms", "confirm-addon", "yes", "once", "json", "wait", "print", "editor", "help", "version", "operator", "shopify", "rw", "accept-webhook-loss", "offline", "no-migrate", "no-shopify", "invite", "new-client", "restore", "revoke", "clients-own", "agency", "pre", "post", "app-deleted", "no-app", "no-store", "files", "now", "external", "card", "list", "dry-run", "full", "unused", "with-extras", "client-asked", "restart", "proven", "retry", "clear", "hold", "i-have-repointed", "over-limits", "no-wait", "report", "client-agreed", "own-dev-app", "not-needed", "needed", "rollback-target", "customer-data-requested", "plan-only"]);
 const QUOTE_ARG = /^q_[A-Za-z0-9]{20}$/;
 const ALIASES                         = { a: "app", h: "help", v: "version", m: "message" };
 export function parseArgs(argv          )       {
@@ -380,6 +407,25 @@ async function createCompletion(c     , v     ) {
   }
   return completion;
 }
+async function moveDevNote(c     , v     )                                                 {
+  const n = v?.devNote;
+  if (!n || typeof n.app !== "string" || !APP_ARG.test(n.app) || typeof n.text !== "string") return { written: false, lines: [] };
+  let base                = null;
+  try {
+    base = apiBase(String(v.devApi));
+  } catch {}
+  const manual = `glow app note ${n.app} "${clean(n.text).replaceAll('"', "'")}"${base ? ` --api ${base}` : ""}`;
+  const api = base ? c.apiAt(base) : null;
+  if (!api) return { written: false, lines: [`Write the Dev App's note on the dev Platform: ${manual}`] };
+  try {
+    const got = await api.ok("GET", `/apps/${n.app}/note`);
+    if (got?.note) return { written: false, lines: [`${n.app} has a note already, kept as it is.`] };
+    await api.ok("POST", `/apps/${n.app}/note`, { note: n.text });
+    return { written: true, lines: [`Wrote ${n.app}'s note on the dev Platform.`] };
+  } catch (error) {
+    return { written: false, lines: [`The Dev App's note was not written (${clean((error         ).message)}). Write it: ${manual}`] };
+  }
+}
 async function siblingOf(c     , info     )                                                                                    {
   const sib = info?.sibling;
   if (!sib || typeof sib.app !== "string" || !APP_ARG.test(sib.app) || (sib.env !== "prod" && sib.env !== "dev")) return null;
@@ -432,6 +478,133 @@ function envArg(v                    )         {
 function notAKey(v                    , what        )       {
   if (v !== undefined && /^gsk-/i.test(v)) throw usage(`That is a Gadget key, not ${what}. A key is accepted only at a command's hidden prompt; delete this one in Gadget if it was shared.`);
 }
+const INVENTORY_FORMAT = "glow-kit.inventory/v1";
+function noValuesGiven(c     )       {
+  for (const p of c.args.positionals) {
+    notAKey(p, "a setting's name");
+    if (p.includes("="))
+      throw usage("A value is never given on the command line: it stays in your shell's history and in any agent's transcript. Type it at glow migrate settings enter's hidden prompt, and change it where it came from if it was a secret.");
+    if (!APP_ARG.test(p) && !/^[A-Za-z_][A-Za-z0-9_]{0,99}$/.test(p))
+      throw usage("Give an App and setting NAMEs only. A value is never given on the command line: type it at glow migrate settings enter's hidden prompt.");
+  }
+}
+function readInventory(file        )                                                                                                                           {
+  let bytes        ;
+  try {
+    bytes = readFileSync(file);
+  } catch (error) {
+    throw new CliError(`Cannot read ${clean(file)}: ${clean((error                         ).code ?? (error         ).message)}.`);
+  }
+  let inv     ;
+  try {
+    inv = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw usage(`${clean(file)} is not JSON. Name the inventory.json the Kit's assess wrote in the App's checkout.`);
+  }
+  if (inv?.format !== INVENTORY_FORMAT || !Array.isArray(inv.env))
+    throw usage(`${clean(file)} is not a ${INVENTORY_FORMAT} inventory. Run the Kit's assess in the App's checkout, then name the inventory.json it wrote.`);
+  const entries = inv.env.map((e     ) => ({
+    name: e?.name,
+    kind: e?.kind,
+    where: Array.isArray(e?.where) ? e.where : [],
+    readBy: (Array.isArray(e?.readBy) ? e.readBy : []).map((r     ) => ({ file: r?.file, line: r?.line })),
+  }));
+  return { entries, digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` };
+}
+function settingsEnv(c     , both         )                          {
+  const env = flag(c.args, "env") ?? (both ? "both" : "prod");
+  if (env !== "prod" && env !== "dev" && !(both && env === "both")) throw usage(`--env is prod${both ? ", dev or both (the default)" : " (the default) or dev"}.`);
+  return env;
+}
+async function settingsApi(c     , b     , env                , app        )                                      {
+  if (env === "prod" || typeof b.devApi !== "string") return { api: c.api(), base: c.base };
+  let base        ;
+  try {
+    base = apiBase(b.devApi);
+  } catch {
+    throw new CliError(`The Platform named no usable API for the Dev App ${app}.`);
+  }
+  const api = c.apiAt(base);
+  if (!api) throw new CliError(`${app} is on ${base}: sign in there first (glow login --api ${base}), then run this again. Nothing was entered.`);
+  return { api, base };
+}
+async function devNamesOf(c     , b     )                                                                                          {
+  const dev = b.apps.dev          ;
+  let at                            ;
+  try {
+    at = await settingsApi(c, b, "dev", dev);
+  } catch (error) {
+    if (!(error instanceof CliError)) throw error;
+    c.io.err(`glow: the Dev App's names were not read: ${error.message.replace(/ Nothing was entered\.$/, "")}`);
+    return null;
+  }
+  try {
+    const n = await at.api.ok("GET", `/apps/${dev}/migrate/settings/names`);
+    return { names: { set: n.set, releasing: n.releasing, provisioned: n.provisioned } };
+  } catch (error) {
+    if (!(error instanceof CliError)) throw error;
+    c.io.err(`glow: ${at.base} did not give the Dev App ${dev}'s names (${error.message}); its column shows the last ones read.`);
+    return null;
+  }
+}
+function enterable(b     , named          )        {
+  const all        = [...(b.groups?.secret ?? []), ...(b.groups?.setting ?? [])].filter((v) => !v.rename && v.required !== false);
+  for (const n of named) {
+    if (!/^[A-Z_][A-Z0-9_]{0,99}$/.test(n)) throw usage(`${clean(n)} is not a setting's name (A-Z, 0-9, _).`);
+    const other = [...(b.groups?.platform ?? []), ...(b.groups?.source ?? [])].find((v     ) => v.name === n);
+    if (other) throw usage(`${n} is ${other.group === "source" ? `Gadget's own: ${clean(other.replacement)}` : `set by ${clean(other.by)}`}. Nobody enters it.`);
+    if (!all.some((v) => v.name === n)) throw usage(`${n} is not a setting or secret the Move still needs (glow migrate settings ${clean(b.move)} lists them).`);
+  }
+  return named.length ? all.filter((v) => named.includes(v.name)) : all;
+}
+const SETTINGS_HEADINGS                         = {
+  platform: "Set by the Platform or the Kit (nobody enters these):",
+  secret: "Secrets a person must enter (glow migrate settings enter, or an Invitation page):",
+  setting: "Plain settings a person must supply (glow migrate settings enter, or an Invitation page):",
+  source: "Gadget's own, and what replaces each:",
+};
+function settingsLines(b     )           {
+  const prod = b.apps?.prod ? clean(b.apps.prod) : "(no production App yet)";
+  const dev = b.apps?.dev ? clean(b.apps.dev) : "(no Dev App yet)";
+  const out = [
+    `Move ${clean(b.move)}: the names its App reads, on ${prod} (production) and ${dev} (dev).`,
+    b.list ? `List uploaded by ${clean(b.list.by)} ${when(b.list.at)}: ${clean(String(b.list.names))} names${b.list.digest ? ` (${clean(b.list.digest)})` : ""}.` : "No list is uploaded yet.",
+  ];
+  if (b.apps?.dev) out.push(b.dev?.seenAt ? `The Dev App's names were read ${when(b.dev.seenAt)}.` : "The Dev App's names have not been read yet.");
+  for (const g of ["platform", "secret", "setting", "source"]) {
+    const rows        = Array.isArray(b.groups?.[g]) ? b.groups[g] : [];
+    if (!rows.length) continue;
+    out.push("", SETTINGS_HEADINGS[g]);
+    out.push(
+      ...table([
+        ["NAME", "PROD", "DEV", g === "platform" ? "SET BY" : g === "source" ? "REPLACED BY" : "NOTE"],
+        ...rows.map((v) => [
+          clean(v.name),
+          clean(v.prod),
+          clean(v.dev),
+          clean(
+            v.mark?.mark === "not-needed"
+              ? `not needed: ${v.mark.reason} (${v.mark.by})`
+              : v.rename ?? v.remedy?.prod ?? v.remedy?.dev ?? v.by ?? v.replacement ?? (v.where?.length ? `read in ${v.where.join(", ")}` : "-"),
+          ),
+        ]),
+      ]),
+    );
+  }
+  out.push("", b.next ? `Next: ${clean(b.next.line)}` : "Every name the App reads has a value on both Apps, or is marked not needed.");
+  return out;
+}
+function settingsStop(c     , b     )         {
+  if (!b.next) return 0;
+  c.io.err(`glow: waiting on ${clean(b.next.who)}: ${clean(b.next.command)}`);
+  return 6;
+}
+function noteLine(note     )         {
+  const text = clean(note?.text);
+  if (!text) return "-";
+  const line = [...text.split("\n", 1)[0]];
+  return line.length > 100 ? `${line.slice(0, 99).join("").trimEnd()}…` : `${line.join("")}${text.includes("\n") ? " …" : ""}`;
+}
 async function appOf(c     , own                  )                                           {
   for (const v of [c.args.positionals[0], flag(c.args, "app"), c.env.GLOW_APP]) notAKey(v, "an App id");
   const p = [...c.args.positionals];
@@ -477,6 +650,784 @@ const domainState = (b     )         => DOMAIN_STATE[b.state] ?? clean(b.state);
 function domainLines(b     )           {
   const record = (n        , r     ) => (r ? [`record ${n}:  ${clean(r.name)}  ${clean(r.type)}  ${clean(r.value)}`] : []);
   return [`state:     ${domainState(b)}`, ...record(1, b.record1), ...record(2, b.record2), clean(b.message)];
+}
+const MIGRATE_RUN_KINDS = ["types", "count", "export", "compare", "handover"]         ;
+const MIGRATE_RUN_ID = /^mr-[0-9a-f]{12}$/;
+const MIGRATE_RUN_POLL_MS = 15_000;
+const MIGRATE_RUN_EXIT                         = { complete: 0, "incomplete-rerun": 4, refused: 3, failed: 1, "redactions-waiting": 6, conflicts: 6, unknown: 6, stopped: 6 };
+function migrateRunLines(r     )           {
+  const move = r.move ? (r.move.record ? `Record it on the Move: ${clean(r.move.record)}` : `On the Move ${clean(r.move.name)}: ${clean(r.move.step)} ${clean(r.move.state)}`) : null;
+  return [
+    `${clean(r.id)}: ${clean(r.kind)} on ${clean(r.gadgetApp)} (${clean(r.gadgetEnv)}${r.production ? ", production" : ""}): ${clean(r.state)}${r.alert ? " (alert)" : ""}`,
+    ...(r.line ? [`  ${clean(r.line)}`] : []),
+    ...(Array.isArray(r.decide) ? r.decide.map((d         ) => `    ${clean(d)}`) : []),
+    `  started ${when(r.startedAt)} by ${clean(r.startedBy)}${r.finishedAt ? `, ended ${when(r.finishedAt)}` : ""}${r.exitCode !== null && r.exitCode !== undefined ? `, exit ${clean(r.exitCode)}` : ""}`,
+    ...(r.report ? [`  report: ${r.report.deleted ? "deleted by the finish step" : `${clean(r.report.where)}${r.report.digest ? ` (${clean(r.report.digest)})` : ""}`}`] : []),
+    ...(move ? [`  ${move}`] : []),
+    ...(r.next ? [`Next: ${clean(r.next)}`] : []),
+  ];
+}
+function stopped(c     , b     )         {
+  print(c, b, () => [
+    `Stopped: ${clean(b.message)}`,
+    `Waiting on: ${clean(b.waitingOn?.who)}`,
+    ...(b.waitingOn?.command ? [`  ${clean(b.waitingOn.command)}`] : []),
+    ...(b.waitingOn?.page ? [`  ${clean(b.waitingOn.page)}`] : []),
+    "Nothing was made or run.",
+  ]);
+  return 6;
+}
+const CUTOVER_USAGE =
+  "glow migrate cutover <move> [--dir <checkout>] [--types <file>] --planned <file> [--source-plan <file>] [--subscriptions <script>] [--api-version <YYYY-MM>] [--plan-only] [--json]";
+const CUTOVER_SUBSCRIPTIONS = "scripts/ensureShopSubscriptions.ts";
+const CUTOVER_SCRIPT = /^(?!\/)(?!.*\.\.)[A-Za-z0-9_./-]{1,200}\.(?:ts|js|mjs)$/;
+const CUTOVER_STEPS = ["source-quiet", "final-export", "redactions", "hold-lifted", "deploy-token", "repoint", "handover", "subscriptions", "catch-up", "schedules", "monitoring", "post-check"]         ;
+const CUTOVER_RELEASE_POLL_MS = 30_000;
+const CUTOVER_RELEASE_MAX_MS = 60 * 60_000;
+const CUTOVER_BUSY_POLL_MS = 60_000;
+const CUTOVER_BUSY_TRIES = 15;
+const CUTOVER_RERUNS = 3;
+const CUTOVER_WORKER_WAIT_MS = 15 * 60_000;
+function plannedConfig(file        )                          {
+  let v     ;
+  try {
+    v = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    throw usage(`--planned ${file}: not a readable JSON file. Write it with: shopify app info --json > ${file}`);
+  }
+  if (v && typeof v === "object" && !Array.isArray(v) && v.configuration && typeof v.configuration === "object") v = v.configuration;
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw usage(`--planned ${file}: not a config object. Write it with: shopify app info --json > ${file}`);
+  return v;
+}
+function webhookApiVersion(planned                                )                     {
+  const v = (planned       )?.webhooks?.api_version;
+  return typeof v === "string" && /^\d{4}-\d{2}$/.test(v) ? v : undefined;
+}
+export function webhookTopic(planned                                , app        )                     {
+  const subs = (planned       )?.webhooks?.subscriptions;
+  if (!Array.isArray(subs)) return undefined;
+  for (const sub of subs) {
+    if (!Array.isArray(sub?.compliance_topics) || !sub.compliance_topics.includes("customers/redact")) continue;
+    const m = typeof sub.uri === "string" ? /^pubsub:\/\/[a-z][a-z0-9-]{4,28}[a-z0-9]:([a-z][a-z0-9]{2,19}-shopify-[a-z0-9]{8,32})$/.exec(sub.uri) : null;
+    if (m && m[1].startsWith(`${app}-shopify-`)) return m[1];
+  }
+  return undefined;
+}
+export function laterExport(runs         , after                                       )             {
+  const since = Date.parse(String(after.startedAt ?? ""));
+  if (!Array.isArray(runs) || !Number.isFinite(since)) return null;
+  const later = runs.filter((x) => x?.kind === "export" && x.id !== after.id && x.state !== "stopped" && Date.parse(String(x.startedAt ?? "")) > since);
+  later.sort((a, b) => Date.parse(String(b.startedAt)) - Date.parse(String(a.startedAt)));
+  return later[0] ?? null;
+}
+function cutoverLines(st     )           {
+  const steps        = Array.isArray(st.steps) ? st.steps : [];
+  return [
+    clean(st.line),
+    ...(st.go
+      ? [
+          `The go: ${clean(st.go.by)} at ${when(st.go.at)}, for ${clean(String(st.go.sha ?? "-").slice(0, 12))}.`,
+          ...table([["STEP", "WHO", "STATE", "AT", "REF"], ...steps.map((s) => [clean(s.step), s.who === "owner" ? "owner" : "sitting", clean(s.state), s.at ? when(s.at) : "-", clean(s.ref ?? "-")])]),
+        ]
+      : []),
+  ];
+}
+async function cutoverPlan(c     , move        , st     , o                                                                                 )                         {
+  const dir = flag(c.args, "dir") ?? process.cwd();
+  const at = (f        ) => (isAbsolute(f) ? f : join(dir, f));
+  const typesFile = flag(c.args, "types") ?? REHEARSE_TYPES.find((f) => existsSync(join(dir, f)));
+  const bytes = typesFile ? readText(at(typesFile)) : null;
+  const types = bytes === null ? null : `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+  let sourcePlan          = null;
+  const sp = flag(c.args, "source-plan");
+  if (sp !== undefined) {
+    try {
+      sourcePlan = JSON.parse(readFileSync(sp, "utf8"));
+    } catch {
+      throw usage(`--source-plan ${sp}: not a readable JSON file (the Source's QuietAndForward plan).`);
+    }
+  }
+  const body = { types, sourcePlan, ...(o.sub ? { subscriptions: o.sub } : {}) };
+  const b = await c.api().ok("POST", `/moves/${move}/cutover/plan`, body);
+  const plan = b.plan ?? {};
+  const checks        = Array.isArray(plan.checks) ? [...plan.checks] : [];
+  if (!o.planned) checks.push({ name: "planned", ok: false, line: "No planned config was given: the post-switch check compares the live Shopify app against it.", who: "the operator", command: `shopify app info --json > planned.json, then --planned planned.json` });
+  if (!typesFile || bytes === null) checks.push({ name: "types", ok: false, line: `No type snapshot found in ${dir} (looked for ${REHEARSE_TYPES.join(", ")}).`, who: "the operator", command: `glow migrate cutover ${move} --dir <the App's checkout>` });
+  const ready = plan.ready === true && checks.every((x) => x.ok);
+  const lines = [
+    `Cutover of ${clean(move)}${plan.app ? ` (production App ${clean(plan.app)})` : ""}: the plan. Nothing has changed, and nothing reaches Shopify, before the go.`,
+    "Checks:",
+    ...checks.map((x) => `  ${x.ok ? "ok  " : "NOT "} ${clean(x.name).padEnd(11)} ${clean(x.line)}${x.ok ? "" : `${x.who ? `\n         Who: ${clean(x.who)}` : ""}${x.command ? `\n         ${clean(x.command)}` : ""}`}`),
+    "In the Partner Dashboard, a person checks (the Platform cannot read these):",
+    ...(plan.partner ?? []).map((p         ) => `  - ${clean(p)}`),
+    `The Source's schedules-off change (${plan.source?.from === "plan-file" ? "from the QuietAndForward plan given" : "plain instructions"}):`,
+    ...(plan.source?.lines ?? []).map((l         ) => `  - ${clean(l)}`),
+    "After the go, in order (each recorded on the Move before the next):",
+    ...(plan.changes ?? []).map((x     , i        ) => `  ${String(i + 1).padStart(2)}. ${clean(x.step).padEnd(13)} ${x.who === "owner" ? "[owner] " : ""}${clean(x.line)}`),
+    "The undo:",
+    ...(plan.undo ?? []).map((u         ) => `  - ${clean(u)}`),
+    clean(plan.files),
+    `Plan ${clean(plan.digest)}.`,
+  ];
+  const out = { move, ready, plan: { ...plan, checks }, state: st };
+  print(c, out, () => lines);
+  if (!ready) {
+    if (!c.json) c.io.err("Not ready: nothing was changed. Each NOT line above says who acts; run this again once they have.");
+    return 6;
+  }
+  const owner = `The go is the Platform owner's alone: they run glow migrate cutover ${move} in a terminal, signed in as themselves, read this plan and type the go there.`;
+  if (has(c.args, "plan-only")) {
+    if (!c.json) c.io.err(`Ready. ${owner}`);
+    return 6;
+  }
+  if (c.env.GLOW_TOKEN) {
+    c.io.err(`GLOW_TOKEN is set, and no token can give the go. ${owner} Nothing was changed.`);
+    return 6;
+  }
+  if (b.owner === false) {
+    c.io.err(`Ready. You are signed in as an operator who is not the Platform's owner, so this sitting does not ask you for the go. ${owner} Nothing was changed.`);
+    return 6;
+  }
+  const code = randomBytes(3).toString("hex");
+  const typed = c.io.terminal ? await c.io.terminal(lines, `\nGive the go for ${move}'s cutover? Merchants will reach the Platform. Type "go ${code}" to go ahead; anything else stops: `) : null;
+  if (typed === null) {
+    c.io.err(`No terminal to ask at. ${owner} Nothing was changed.`);
+    return 6;
+  }
+  if (typed.trim() !== `go ${code}`) {
+    c.io.err("No go: nothing was changed. The Source still serves.");
+    return 6;
+  }
+  const r = await c.api().call("POST", `/moves/${move}/cutover/go`, { digest: plan.digest, ...body });
+  if (r.status < 200 || r.status >= 300) throw refusal(r);
+  if (!c.json) c.io.err(`The go is recorded for ${clean(move)} (${clean(r.body?.state?.go?.by)}). The sitting starts.`);
+  return null;
+}
+async function cutoverSitting(c     , move        , first     , o                                                                               )                  {
+  const api = c.api();
+  const rec = first.record ?? {};
+  const app = typeof rec.app === "string" && APP_ARG.test(rec.app) ? rec.app : null;
+  if (!app) throw new CliError(`${clean(move)} has no production App recorded: the sitting cannot carry on.`);
+  const goAt = Date.parse(first.go?.at ?? "");
+  const done           = [];
+  const state = async () => api.ok("GET", `/moves/${move}/cutover`);
+  const record = async (step        , s                               , ref                , note         ) => {
+    const r = await api.call("POST", `/moves/${move}/cutover/steps`, { step, state: s, ...(ref ? { ref } : {}), ...(note ? { note } : {}) });
+    if (r.status < 200 || r.status >= 300) throw refusal(r);
+    if (s === "done") done.push(step);
+    return r.body;
+  };
+  const finish = async (code        , head          ) => {
+    const now = await state();
+    const tail = [
+      ...head,
+      ...(done.length ? [`Done this time: ${done.join(", ")}.`] : []),
+      clean(now.line),
+      now.repointed === "no" ? "The Source still serves: nothing has moved the Shopify app." : `Still to do: ${(now.remaining ?? []).join(", ") || "nothing"}.`,
+    ];
+    print(c, { ...now, exit: code }, () => tail);
+    return code;
+  };
+  const wait = (who        , why        , how                , detail            = []) => finish(6, [`Waiting on ${clean(who)}: ${clean(why)}`, ...detail.map((d) => `  ${clean(d)}`), ...(how ? [`  ${clean(how)}`] : []), `Run glow migrate cutover ${move} again once that is done: the sitting carries on from there.`]);
+  const fail = async (step        , why        , ref                ) => {
+    await record(step, "failed", ref ?? null, why.slice(0, 400)).catch(() => {});
+    return finish(1, [`${step} failed: ${clean(why)}`]);
+  };
+  const startRun = async (kind        , extra                          = {})                                     => {
+    for (let i = 0; ; i++) {
+      const r = await api.call("POST", `/apps/${app}/migrate/runs`, { kind, gadgetEnv: "production", confirmEnv: "production", ...extra });
+      if (r.status === 409 && r.body?.stopped) return { stop: r.body };
+      if (r.status === 409 && r.body?.error === "run_busy" && i < CUTOVER_BUSY_TRIES) {
+        if (!c.json) c.io.err(`${kind}: ${clean(r.body?.message ?? "the last run's key read is still being taken back")}; trying again in a minute.`);
+        await sleepFor(c.sleep, CUTOVER_BUSY_POLL_MS);
+        continue;
+      }
+      if (r.status < 200 || r.status >= 300) throw refusal(r);
+      if (!c.json) c.io.err(`${kind}: started ${clean(r.body?.run?.id)}`);
+      return { run: r.body?.run ?? {} };
+    }
+  };
+  const runOf = async (id        ) => (await api.ok("GET", `/apps/${app}/migrate/runs/${encodeURIComponent(id)}`)).run ?? {};
+  const follow = async (run     ) => {
+    const until = c.now() + 3 * 3_600_000 + 15 * 60_000;
+    let last = "";
+    while (!RUN_ENDS.has(run.state)) {
+      if (c.now() > until) return run;
+      await sleepFor(c.sleep, MIGRATE_RUN_POLL_MS);
+      run = await runOf(run.id);
+      if (!c.json && run.line && run.line !== last) c.io.err(`${clean(run.kind)}: ${clean(run.line)}`);
+      last = run.line ?? last;
+    }
+    return run;
+  };
+  const ended = (step        , run     ) => {
+    if (!RUN_ENDS.has(run.state)) return wait("the run", `${run.id} is still ${run.state} after the job's own timeout.`, `glow migrate runs ${app} ${run.id}`);
+    if (["stopped", "unknown", "conflicts", "redactions-waiting", "incomplete-rerun"].includes(run.state))
+      return wait(run.waitingOn?.who ?? (run.state === "conflicts" ? "the operator" : "the Platform's operations"), `${step}: ${run.id} ended ${run.state}${run.note || run.line ? `: ${run.note ?? run.line}` : ""}`, run.next ?? run.waitingOn?.command ?? `glow migrate runs ${app} ${run.id}`, Array.isArray(run.decide) ? run.decide : []);
+    return fail(step, `${run.id} ended ${run.state}${run.line ? `: ${run.line}` : ""}`, run.id);
+  };
+  const stoppedAt = (step        , s     ) => wait(s.waitingOn?.who ?? "someone", `${step}: ${s.message ?? "the Platform stopped before the run"}`, s.waitingOn?.command ?? s.waitingOn?.page ?? null);
+  const exportRun = async (step        )                                        => {
+    let s = await startRun("export");
+    if (s.stop && /\scount\b/.test(String(s.stop.waitingOn?.command ?? ""))) {
+      const cnt = await startRun("count");
+      if (cnt.stop) return { code: await stoppedAt(step, cnt.stop) };
+      const counted = await follow(cnt.run);
+      if (counted.state !== "complete") return { code: await ended(step, counted) };
+      s = await startRun("export");
+    }
+    if (s.stop) return { code: await stoppedAt(step, s.stop) };
+    await record(step, "waiting", s.run.id);
+    return { run: s.run };
+  };
+  const exportsUntil = async (step        , ref               , redactionsOk         )                         => {
+    let run      = ref ? await runOf(ref) : null;
+    if (run?.state === "stopped") run = null;
+    if (run?.state === "conflicts") run = laterExport((await api.ok("GET", `/apps/${app}/migrate/runs`)).runs, run) ?? run;
+    for (let i = 0; i < CUTOVER_RERUNS * 2; i++) {
+      if (!run) {
+        const s = await exportRun(step);
+        if (s.code !== undefined) return s.code;
+        run = s.run;
+      }
+      run = await follow(run);
+      if (run.kind === "redeliver") {
+        if (run.state !== "complete") return ended(step, run);
+        run = null;
+        continue;
+      }
+      if (run.state === "complete" || (redactionsOk && run.state === "redactions-waiting")) {
+        await record(step, "done", run.id, run.state === "complete" ? undefined : "redaction requests listed: re-delivered next");
+        return null;
+      }
+      if (run.state === "incomplete-rerun") {
+        run = null;
+        continue;
+      }
+      if (run.state === "redactions-waiting") {
+        if (!o.apiVersion) return wait("the operator", `${run.id} lists redaction requests to re-deliver, and the App's webhook API version is not known.`, `glow migrate cutover ${move} --planned <file> (its webhooks.api_version), or --api-version <YYYY-MM>`);
+        const topic = webhookTopic(o.planned, app);
+        const r = await api.call("POST", `/apps/${app}/migrate/redeliver`, { from: run.id, apiVersion: o.apiVersion, ...(topic ? { topic } : {}) });
+        if (r.status === 409 && r.body?.stopped) return stoppedAt(step, r.body);
+        if (r.status < 200 || r.status >= 300) throw refusal(r);
+        if (!c.json) c.io.err(`${step}: re-delivering ${Array.isArray(r.body?.batch) ? r.body.batch.length : "the"} redaction request(s) as ${clean(r.body?.run?.id)}`);
+        run = r.body?.run ?? {};
+        await record(step, "waiting", run.id);
+        continue;
+      }
+      return ended(step, run);
+    }
+    return wait("the operator", `${step}: the export did not settle after ${CUTOVER_RERUNS * 2} runs.`, `glow migrate runs ${app}`);
+  };
+  const heldHandover = async ()                      => {
+    const listed        = (await api.ok("GET", `/apps/${app}/migrate/runs`)).runs ?? [];
+    return listed.find((x) => x.kind === "handover" && x.state === "running" && x.hold && !x.hold.launchedAt && Date.parse(x.startedAt) >= goAt) ?? null;
+  };
+  const prepareHandover = async ()                         => {
+    for (let tries = 0; tries < 3; tries++) {
+      let run = await heldHandover();
+      if (run?.hold?.granted && Date.parse(run.hold.repointBy ?? "") <= c.now()) {
+        if (!c.json) c.io.err(`repoint: the prepared handover ${clean(run.id)} can be launched only until ${clean(run.hold.launchBy)}: giving it up and preparing it again.`);
+        await api.ok("POST", `/apps/${app}/migrate/runs/${encodeURIComponent(run.id)}/abandon`, {});
+        run = null;
+      }
+      if (!run) {
+        const s = await startRun("handover", { prepare: true });
+        if (s.stop) return stoppedAt("repoint", s.stop);
+        run = s.run;
+      }
+      const until = c.now() + 25 * 60_000;
+      while (run.state === "running" && !run.hold?.granted && c.now() <= until) {
+        await sleepFor(c.sleep, MIGRATE_RUN_POLL_MS);
+        run = await runOf(run.id);
+      }
+      if (run.state === "running" && run.hold?.granted && Date.parse(run.hold.repointBy ?? "") > c.now()) {
+        if (!c.json) c.io.err(`repoint: the handover ${clean(run.id)} is prepared, its grant in hand until ${clean(run.hold.launchBy)}.`);
+        return null;
+      }
+      if (run.state === "running" && !run.hold?.granted) return wait("the ops lane", `The handover ${run.id} is still waiting for its grant of the key's read: the repoint waits for it.`, `glow migrate runs ${app} ${run.id}`);
+      if (run.state !== "running" && run.state !== "stopped") return ended("repoint", run);
+      if (run.state === "stopped" && !c.json) c.io.err(`repoint: the prepared handover ${clean(run.id)} stopped: ${clean(run.note ?? run.line ?? "")}`);
+    }
+    return wait("the ops lane", "The handover could not be prepared with its grant in hand after 3 tries: the repoint waits for it.", `glow migrate runs ${app}`);
+  };
+  const launchHandover = async (run     )                      => {
+    const r = await api.call("POST", `/apps/${app}/migrate/runs/${encodeURIComponent(run.id)}/launch`, { repointed: true });
+    if (r.status === 409 && r.body?.stopped) {
+      if (!c.json) c.io.err(`handover: ${clean(r.body?.message ?? "the prepared run was not launched")}`);
+      return null;
+    }
+    if (r.status < 200 || r.status >= 300) throw refusal(r);
+    if (!c.json) c.io.err(`handover: launched ${clean(run.id)}`);
+    return r.body?.run ?? run;
+  };
+  const owner = async (step        , question        , word        , why        , how        ) => {
+    const typed = c.io.terminal ? await c.io.terminal([], `\n${question} Type "${word}" when it is; anything else stops: `) : null;
+    if (typed === null || typed.trim() !== word) return wait("the Platform's owner, at this terminal", why, how);
+    await record(step, "done", null, "said at the terminal by the person running the sitting");
+    return null;
+  };
+  for (let guard = 0; guard < CUTOVER_STEPS.length * 3; guard++) {
+    const st = await state();
+    if (st.done) return finish(0, [`${clean(move)}'s cutover is done.`]);
+    const step         = st.next;
+    const view = (st.steps ?? []).find((s     ) => s.step === step) ?? {};
+    const ref                = view.state === "waiting" && typeof view.ref === "string" ? view.ref : null;
+    if (!c.json) c.io.err(`-- ${step}`);
+    let code                = null;
+    switch (step) {
+      case "source-quiet":
+        code = await owner(
+          step,
+          "Turn the Source's schedules off in production, as the plan's Source lines say (glow migrate cutover --plan-only shows them again), and deploy it. Merchants still use the Source.",
+          "quiet",
+          "the Source's schedules are turned off by its owner, and said so at the terminal.",
+          `glow migrate cutover ${move}, in a terminal`,
+        );
+        break;
+      case "final-export":
+        code = await exportsUntil(step, ref, true);
+        break;
+      case "redactions": {
+        const base = ref ?? (st.steps ?? []).find((s     ) => s.step === "final-export")?.ref ?? null;
+        code = await exportsUntil(step, base, false);
+        break;
+      }
+      case "hold-lifted": {
+        const r = await api.call("POST", `/moves/${move}/cutover/steps`, { step, state: "done" });
+        if (r.status === 409 && r.body?.error === "still_held")
+          code = await wait("the Platform's owner", `${app}'s Shopify config is still held in the running registry. The owner merges the reviewed change removing "configDeploy": "held" for ${app} and deploys the Platform.`, `ops/deploy/status`);
+        else if (r.status < 200 || r.status >= 300) throw refusal(r);
+        else done.push(step);
+        break;
+      }
+      case "deploy-token": {
+        const how = `glow shopify deploy-token set ${app} --env prod`;
+        for (let i = 0; i < 3; i++) {
+          const r = await api.call("POST", `/moves/${move}/cutover/steps`, { step, state: "done" });
+          if (r.status >= 200 && r.status < 300) {
+            done.push(step);
+            code = null;
+            break;
+          }
+          if (r.status !== 409 || r.body?.error !== "no_token") throw refusal(r);
+          const typed = c.io.terminal ? await c.io.terminal([], `\nStore ${app}'s deploy token at the hidden prompt of: ${how}  (in another terminal). Type "stored" when it is; anything else stops: `) : null;
+          if (typed === null || typed.trim() !== "stored") {
+            code = await wait("the Platform's owner, at a hidden prompt", `${app}'s deploy token is stored after the go, by its owner.`, how);
+            break;
+          }
+          code = i === 2 ? await wait("the Platform's owner, at a hidden prompt", `No deploy token for ${app} stored after the go was found.`, how) : null;
+        }
+        break;
+      }
+      case "repoint": {
+        const until = c.now() + CUTOVER_RELEASE_MAX_MS;
+        let recorded = ref !== null;
+        if (!recorded) {
+          code = await prepareHandover();
+          if (code !== null) break;
+        }
+        for (;;) {
+          const r = await api.call("POST", `/moves/${move}/cutover/repoint`, {});
+          if (r.status < 200 || r.status >= 300) {
+            const why = refusal(r).message;
+            code = recorded ? await fail(step, why) : await wait("the operator", `The repoint was not released: ${why}`, `glow releases ${app}`);
+            break;
+          }
+          const b = r.body ?? {};
+          if (b.release?.id && !recorded) {
+            await record(step, "waiting", b.release.id);
+            recorded = true;
+          }
+          if (!c.json && b.line) c.io.err(`repoint: ${clean(b.line)}${b.release ? ` (${clean(b.release.state)}${b.release.step ? ` at ${clean(b.release.step)}` : ""})` : ""}`);
+          if (b.unlocked === "waiting") {
+            code = await wait(`a maintainer of ${app}`, clean(b.line), `glow unlock ${app}`);
+            break;
+          }
+          if (b.release?.state === "succeeded") {
+            await record(step, "done", b.release.id);
+            code = null;
+            break;
+          }
+          if (b.release && !["pending", "running"].includes(b.release.state)) {
+            code = await fail(step, `the repoint release ${b.release.id} ended ${b.release.state}${b.release.error ? `: ${b.release.error}` : ""}. Its Shopify config deploy may or may not have run: read glow releases ${app} before anything else.`, b.release.id);
+            break;
+          }
+          if (c.now() > until) {
+            code = await wait("the release", `The repoint release ${b.release?.id ?? ""} is still ${b.release?.state ?? "not made"}.`, `glow releases ${app}`);
+            break;
+          }
+          await sleepFor(c.sleep, CUTOVER_RELEASE_POLL_MS);
+        }
+        break;
+      }
+      case "handover": {
+        let run      = ref ? await runOf(ref) : null;
+        if (run?.state === "stopped") run = null;
+        if (!run && !ref) {
+          const held = await heldHandover();
+          const claim = await api.ok("POST", `/moves/${move}/cutover/handover`, held ? { run: held.id } : {});
+          if (!claim.first) {
+            const listed        = (await api.ok("GET", `/apps/${app}/migrate/runs`)).runs ?? [];
+            run = listed.find((x) => x.kind === "handover" && Date.parse(x.startedAt) >= goAt) ?? null;
+            if (run?.state === "stopped") run = null;
+          } else run = held;
+        }
+        if (run?.hold && !run.hold.launchedAt && run.state === "running") {
+          run = await launchHandover(run);
+          if (run) await record(step, "waiting", run.id);
+        }
+        for (let i = 0; i <= CUTOVER_RERUNS; i++) {
+          if (!run) {
+            const s = await startRun("handover", { repointed: true });
+            if (s.stop) {
+              code = await stoppedAt(step, s.stop);
+              break;
+            }
+            run = s.run;
+            await record(step, "waiting", run.id);
+          }
+          run = await follow(run);
+          if (run.state === "complete") {
+            await record(step, "done", run.id);
+            code = null;
+            break;
+          }
+          if (run.state !== "incomplete-rerun" || i === CUTOVER_RERUNS) {
+            code = await ended(step, run);
+            break;
+          }
+          run = null;
+        }
+        break;
+      }
+      case "subscriptions": {
+        for (const mode of ["--dry-run", "--config-deployed"]) {
+          const b = await api.ok("POST", `/apps/${app}/run`, { args: ["node", o.sub, mode] });
+          if (!c.json) c.io.err(`subscriptions: ${o.sub} ${mode} as ${clean(b.run)}`);
+          const until = c.now() + 30 * 60_000;
+          let r      = { state: "running" };
+          while (r.state === "running" && c.now() <= until) {
+            await sleepFor(c.sleep, 5_000);
+            r = await api.ok("GET", `/apps/${app}/runs/${encodeURIComponent(b.run)}`);
+          }
+          if (r.state !== "succeeded") {
+            code = await (r.state === "running" ? wait("the run", `${o.sub} ${mode} is still running.`, `glow run status ${app} ${b.run} --wait`) : fail(step, `${o.sub} ${mode} ${r.state}${r.error ? `: ${r.error}` : ""} (glow logs ${app} --source task --execution ${b.execution ?? "-"})`, b.run));
+            break;
+          }
+        }
+        if (code === null) await record(step, "done", null, `${o.sub} --config-deployed, as ${app}`);
+        break;
+      }
+      case "catch-up":
+        code = await exportsUntil(step, ref, false);
+        break;
+      case "schedules": {
+        const on = await api.ok("POST", `/moves/${move}/cutover/schedules`, {});
+        const ws         = String(on.worker?.status ?? "none");
+        if (!c.json) c.io.err(`schedules: ${clean(on.worker?.message ?? "")}`);
+        if (ws === "failed") {
+          code = await fail(step, `the Worker was not moved: ${on.worker?.message ?? "no reason given"}`);
+          break;
+        }
+        if (ws === "left") {
+          code = await wait("the Platform's operations", `the Worker was not moved: ${on.worker?.message ?? "no reason given"}`, `glow status ${app}`);
+          break;
+        }
+        const names = await api.ok("GET", `/apps/${app}/migrate/settings/names`);
+        const set           = Array.isArray(names.set) ? names.set : [];
+        const releasing           = Array.isArray(names.releasing) ? names.releasing : [];
+        if (releasing.includes("JOBS_SCHEDULES")) {
+          code = await wait("the config release", "A config release changing JOBS_SCHEDULES is under way.", `glow releases ${app}`);
+          break;
+        }
+        if (set.includes("JOBS_SCHEDULES")) {
+          const b = await api.ok("POST", `/apps/${app}/env`, { set: {}, unset: ["JOBS_SCHEDULES"] });
+          if ((await followConfig(c, app, String(b.config?.id))) !== 0) {
+            code = await fail(step, `the config release removing JOBS_SCHEDULES (${b.config?.id}) did not succeed: glow env status ${app} ${b.config?.id}`, String(b.config?.id));
+            break;
+          }
+        }
+        let r      = null;
+        const until = c.now() + CUTOVER_WORKER_WAIT_MS;
+        for (;;) {
+          r = await api.call("POST", `/moves/${move}/cutover/steps`, { step, state: "done", note: set.includes("JOBS_SCHEDULES") ? "The Move's hold lifted, JOBS_SCHEDULES unset; the tick resumes and the Worker runs its schedules" : "The Move's hold lifted; the tick resumes and the Worker runs its schedules" });
+          if (r.status === 409 && (r.body?.error === "worker_moving" || r.body?.error === "worker_schedules_off") && c.now() <= until) {
+            await sleepFor(c.sleep, 10_000);
+            if (r.body?.error === "worker_schedules_off") await api.ok("POST", `/moves/${move}/cutover/schedules`, {});
+            continue;
+          }
+          break;
+        }
+        if (r.status === 409 && (r.body?.error === "worker_moving" || r.body?.error === "worker_schedules_off")) {
+          code = await wait("the Worker", clean(r.body?.message ?? "the Worker still runs with its schedules off"), `glow status ${app}`);
+          break;
+        }
+        if (r.status < 200 || r.status >= 300) throw refusal(r);
+        done.push(step);
+        break;
+      }
+      case "monitoring":
+        code = await owner(step, "Set up monitoring for the App: ENV=prod ops/monitoring/setup.sh, then its --check, now that its schedules run.", "monitored", "the monitoring setup is the owner's, and said so at the terminal.", "ENV=prod ops/monitoring/setup.sh, then ENV=prod ops/monitoring/setup.sh --check");
+        break;
+      case "post-check": {
+        if (!o.planned) {
+          code = await wait("the operator", "The post-switch check compares the live Shopify app against the planned config.", `glow migrate cutover ${move} --planned <file>`);
+          break;
+        }
+        if (typeof rec.client !== "string" || typeof rec.organization !== "string" || typeof rec.shopifyApp !== "string") {
+          code = await fail(step, "the Move does not name its Client, organization and Shopify app, so the live config cannot be read.");
+          break;
+        }
+        const b = await api.ok("POST", `/clients/${rec.client}/migrate/switch-check`, { organization: rec.organization, app: rec.shopifyApp, phase: "post", planned: o.planned });
+        if (b.verdict !== "ok") {
+          code = await fail(step, b.verdict === "lapsed" ? `the Partner Link lapsed: ${b.warning}` : `the live Shopify app does not point at the Platform everywhere: ${(b.problems ?? []).join("; ")}`);
+          break;
+        }
+        await record(step, "done", null, "the active version carries the Platform's URLs, webhooks and app proxy");
+        break;
+      }
+      default:
+        throw new CliError(`The Platform names a step this glow does not know (${clean(step)}): update glow and run this again.`);
+    }
+    if (code !== null) return code;
+  }
+  return wait("the operator", "The sitting went round more times than it has steps.", `glow migrate cutover ${move}`);
+}
+const REHEARSE_CASES = "kit/compare-cases.ts";
+const REHEARSE_PERMISSIONS = "accessControl/permissions.gadget.ts";
+const REHEARSE_TYPES = ["types.json", "db/types.json", "gadget-types.json"];
+const REHEARSE_EXPORTS = 3;
+const REHEARSE_FRESH_MS = 24 * 3_600_000;
+const PCD_TOPIC = /^(?:orders|order_transactions|customers|customer|customer_payment_methods|customers_marketing_consent|customers_email_marketing_consent|customer_account_settings|draft_orders|fulfillments|fulfillment_orders|fulfillment_events|checkouts|carts|refunds|returns|reverse_deliveries|reverse_fulfillment_orders|subscription_contracts|subscription_billing_attempts|subscription_billing_cycles|disputes|tender_transactions)\//;
+const COMPLIANCE_TOPICS = new Set(["customers/data_request", "customers/redact", "shop/redact"]);
+const REHEARSE_BUSY_MS = 15 * 60_000;
+const REHEARSE_BUSY_POLL_MS = 30_000;
+const RUN_ENDS = new Set(["complete", "incomplete-rerun", "redactions-waiting", "conflicts", "refused", "failed", "unknown", "stopped"]);
+function readText(file        )                {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+export function customerDataTopics(dir        )           {
+  let files          ;
+  try {
+    files = readdirSync(dir).filter((f) => /^shopify[.]app(?:[.][A-Za-z0-9_-]+)?[.]toml$/.test(f));
+  } catch {
+    return [];
+  }
+  const found = new Set        ();
+  for (const f of files) {
+    const text = readText(join(dir, f)) ?? "";
+    for (const m of text.matchAll(/(?<![A-Za-z_])topics\s*=\s*\[([^\]]*)\]/g)) {
+      for (const t of m[1].matchAll(/["']([a-z_]+\/[a-z_]+)["']/g)) if (PCD_TOPIC.test(t[1]) && !COMPLIANCE_TOPICS.has(t[1])) found.add(t[1]);
+    }
+  }
+  return [...found].sort();
+}
+export function extensionsOf(dir        , deployIn               )                  {
+  let names          ;
+  try {
+    names = readdirSync(join(dir, "extensions")).sort();
+  } catch {
+    return [];
+  }
+  const out                  = [];
+  for (const name of names) {
+    const toml = readText(join(dir, "extensions", name, "shopify.extension.toml"));
+    if (toml === null) continue;
+    const type = /^\s*type\s*=\s*["']([^"']+)["']/m.exec(toml)?.[1] ?? "unknown";
+    let why                = null;
+    if (deployIn !== "cloud-build") why = "the Platform does not release this App's extensions: its registry entry does not deploy them (shopify.deployIn is not cloud-build). Deploy them with the Shopify CLI, or ask a Platform operator to turn it on.";
+    else if (existsSync(join(dir, "extensions", name, "Cargo.toml"))) why = "a Rust Function: the Platform's build has no Rust toolchain, so it is not released. Build and deploy it with the Shopify CLI.";
+    else {
+      const pkg = readText(join(dir, "extensions", name, "package.json"));
+      let deps = 0;
+      try {
+        const p = pkg ? JSON.parse(pkg) : {};
+        deps = Object.keys(p.dependencies ?? {}).length + Object.keys(p.devDependencies ?? {}).length;
+      } catch {
+        deps = 1;
+      }
+      if (deps && !existsSync(join(dir, "extensions", name, "package-lock.json"))) why = "it has dependencies and no package-lock.json, so the Platform's build refuses it. Commit a package-lock.json (npm install) to have it released.";
+    }
+    out.push({ name, type, released: why === null, why });
+  }
+  return out;
+}
+export function typesDrift(committed     , live     )           {
+  const show = (t     ) => `${t.list ? "[" : ""}${t.type}${t.list ? "]" : ""}${t.nonNull ? "!" : ""}`;
+  const a = committed?.models ?? {};
+  const b = live?.models ?? {};
+  const out           = [];
+  for (const m of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
+    if (!a[m]) out.push(`${m}: in Gadget, not in the snapshot`);
+    else if (!b[m]) out.push(`${m}: in the snapshot, not in Gadget`);
+    else
+      for (const f of [...new Set([...Object.keys(a[m]), ...Object.keys(b[m])])].sort()) {
+        const x = a[m][f];
+        const y = b[m][f];
+        if (!x) out.push(`${m}.${f}: ${show(y)} in Gadget, not in the snapshot`);
+        else if (!y) out.push(`${m}.${f}: in the snapshot, not in Gadget`);
+        else if (show(x) !== show(y) || x.kind !== y.kind) out.push(`${m}.${f}: ${show(x)} (${x.kind}) in the snapshot, ${show(y)} (${y.kind}) in Gadget`);
+      }
+  }
+  return out;
+}
+export function exportChanges(report     )                {
+  if (!Array.isArray(report?.models)) return null;
+  return report.models.reduce((n        , m     ) => n + (Number(m?.inserted) || 0) + (Number(m?.updated) || 0), 0);
+}
+export function kitNames(kit     )           {
+  const NAME = /^(?:@[a-z0-9-]{1,60}\/)?[a-z0-9-]{1,60}$/;
+  const given            = Array.isArray(kit?.packages) ? kit.packages.slice(0, 4) : [kit?.package];
+  return [...new Set(given.filter((n)              => typeof n === "string" && NAME.test(n)))];
+}
+function kitIn(dir        , pkg        )                                                                     {
+  const k = join(dir, "node_modules", pkg);
+  let version                = null;
+  try {
+    version = JSON.parse(readFileSync(join(k, "package.json"), "utf8")).version ?? null;
+  } catch {}
+  return { version, casesFlag: (readText(join(k, "dist/cli/compare.js")) ?? "").includes("--cases"), generator: existsSync(join(k, "dist/cli/compare-cases.js")) };
+}
+const REHEARSE_MANIFEST = "db/manifest.ts";
+async function releaseLacks(c     , api     , dev        , branch               , dir        , given          )                         {
+  const files = given.filter((f) => !isAbsolute(f) && !f.split(/[\\/]/).includes(".."));
+  if (!files.length) return null;
+  const LIST = 50;
+  let b     ;
+  try {
+    b = await api.ok("GET", `/apps/${dev}/releases`, undefined, { limit: String(LIST), released: "1" });
+  } catch (error) {
+    if (!(error instanceof CliError)) throw error;
+    c.io.err(`glow: the Dev App's releases were not read (${error.message}), so whether its release has ${files.join(", ")} was not checked.`);
+    return null;
+  }
+  const SHA = /^[0-9a-f]{40}$/;
+  let sha               ;
+  if (b && "released" in b) sha = typeof b.released?.sha === "string" && SHA.test(b.released.sha) ? b.released.sha : null;
+  else {
+    const list        = Array.isArray(b?.releases) ? b.releases : [];
+    sha = list.find((r) => r?.state === "succeeded" && typeof r.sha === "string" && SHA.test(r.sha))?.sha ?? null;
+    if (!sha && list.length >= LIST) {
+      c.io.err(`glow: none of the Dev App's last ${LIST} releases succeeded, and this Platform does not name an older one, so whether its release has ${files.join(", ")} was not checked.`);
+      return null;
+    }
+  }
+  if (!sha) return null;
+  const from = branch ? `the branch ${clean(branch)}` : "the branch it releases from";
+  const git = (...args          ) => autoExec(c, "git", ["-C", dir, ...args], dir);
+  if ((await git("cat-file", "-e", `${sha}^{commit}`)).code !== 0) {
+    c.io.err(`glow: ${dir} does not have ${sha.slice(0, 12)}, the Dev App's release, so whether it has ${files.join(", ")} was not checked (git fetch, then run this again, to check).`);
+    return null;
+  }
+  const missing           = [];
+  for (const f of files) if ((await git("cat-file", "-e", `${sha}:./${f}`)).code !== 0) missing.push(f);
+  if (!missing.length) return null;
+  const head = (await git("rev-parse", "HEAD")).out[0]?.trim() ?? "";
+  const headSha = /^[0-9a-f]{40}$/.test(head) ? head : null;
+  const uncommitted           = [];
+  if (headSha) for (const f of missing) if ((await git("cat-file", "-e", `${headSha}:./${f}`)).code !== 0) uncommitted.push(f);
+  const release = headSha ? `the checkout's commit ${headSha.slice(0, 12)}` : "the checkout's commit";
+  return (
+    `The Dev App ${clean(dev)} runs ${sha.slice(0, 12)} (its last release, from ${from}), which has no ${missing.join(", ")}: the runs read ${missing.length > 1 ? "them" : "it"} from the released App, not from this checkout. ` +
+    (uncommitted.length ? `Commit ${uncommitted.join(", ")} first. ` : "") +
+    `Release ${release} first: push it to ${from} (glow deploy ${clean(dev)} releases that branch's head), wait for glow releases ${clean(dev)} to show it succeeded, and run this again.`
+  );
+}
+const FINISH_USAGE = "glow migrate finish <move> [--json]";
+const FORWARD_USAGE = "glow migrate finish forward <move> (--dir <checkout of the Gadget branch> --to https://<the App's address> [--keep <path>]... | --pr <its pull request's URL>)";
+const FINISH_MARK_USAGE = 'glow migrate finish mark <move> <item> <done|kept|open> [--reason "<why>"] [--ref <pull request or run>]';
+const FINISH_ITEMS = ["forward", "handover", "watch-week", "rollback-window", "key", "reports", "shopify-config", "source"];
+const FORWARD_FILE = "api/utils/forwardToPlatform.ts";
+const SCOPE_FILE = "api/routes/+scope.ts";
+const MOVE_NAME_ARG = /^[a-z][a-z0-9-]{2,39}$/;
+const KEEP_PATH = /^\/[A-Za-z0-9._~\/-]{0,200}$/;
+function forwardSource(origin        , keep          )         {
+  return `export const WRITTEN_BY = "glow migrate finish forward";
+export const PLATFORM_ORIGIN = ${JSON.stringify(origin)};
+export const VIA = "via=gadget";
+const STAYS = new Set<string>(${JSON.stringify(keep)});
+
+interface RequestLike {
+  method?: string;
+  url?: string;
+}
+
+export function forwardToPlatform(
+  request: RequestLike,
+  environment: string | undefined = process.env.GADGET_ENV,
+  setting: string | undefined = process.env.FORWARD_TO_PLATFORM
+): { status: 302 | 307; location: string } | null {
+  if (setting !== "on") return null;
+  if (environment === "development") return null;
+  const method = (request.method ?? "GET").toUpperCase();
+  if (method === "OPTIONS") return null;
+
+  const url = request.url ?? "/";
+  const at = url.indexOf("?");
+  const path = at === -1 ? url : url.slice(0, at);
+  const query = at === -1 ? "" : url.slice(at + 1);
+  if (STAYS.has(path.replace(/\\/+$/, ""))) return null;
+
+  const safePath = \`/\${path.replace(/^[/\\\\]+/, "")}\`;
+  return {
+    status: method === "GET" || method === "HEAD" ? 302 : 307,
+    location: \`\${PLATFORM_ORIGIN}\${safePath}?\${query ? \`\${query}&\` : ""}\${VIA}\`,
+  };
+}
+`;
+}
+const FORWARD_HOOK = `  server.addHook("onRequest", async (request, reply) => {
+    const to = forwardToPlatform(request);
+    if (!to) return;
+    return reply
+      .code(to.status)
+      .header("Access-Control-Allow-Origin", "*")
+      .header("Cache-Control", "no-store")
+      .redirect(to.location);
+  });`;
+function scopeSource()         {
+  return `${["import type { Server } from \"gadget-server\";", "import { forwardToPlatform } from \"../utils/forwardToPlatform\";"].join("\n")}
+
+export default async function (server: Server) {
+${FORWARD_HOOK}
+}
+`;
+}
+function finishLines(st     )           {
+  const items        = Array.isArray(st?.items) ? st.items : [];
+  const out = [clean(st?.line ?? "")];
+  if (!st?.started) return out;
+  out.push(
+    ...table([
+      ["ITEM", "STATE", "DUE", "WHAT, OR WHO IT WAITS ON"],
+      ...items.map((i) => [
+        clean(i.item),
+        clean(i.state),
+        i.due ? when(i.due).slice(0, 10) : "-",
+        i.waitingOn ? `${clean(i.line)} Waits on ${clean(i.waitingOn.who)}${i.waitingOn.command ? `: ${clean(i.waitingOn.command)}` : "."}` : clean(i.line),
+      ]),
+    ]),
+  );
+  const shops            = Array.isArray(st.tail?.shops) ? st.tail.shops : [];
+  if (st.tail?.waiting && shops.length) {
+    out.push(`Shops that have not reopened the App since the handover (${shops.length}):`);
+    for (const s of shops.slice(0, 50)) out.push(`  ${clean(s)}`);
+    if (shops.length > 50) out.push(`  and ${shops.length - 50} more: --json lists them all.`);
+  }
+  const a = st.arrivals;
+  if (a) {
+    out.push(`Requests that still arrive by the old address (marked via=gadget): ${clean(a.line)}`);
+    if (a.readable && Array.isArray(a.weeks))
+      out.push(...table([["WEEK FROM", "TO", "REQUESTS"], ...a.weeks.map((w     ) => [when(w.from).slice(0, 10), when(w.to).slice(0, 10), `${w.capped ? "at least " : ""}${Number(w.count) || 0}`])]).map((l) => `  ${l}`));
+    const fwd = items.find((i) => i.item === "forward");
+    if (fwd && fwd.state !== "done") out.push("  The forward is not recorded as on, so these counts say nothing yet about who still uses the old address.");
+  }
+  return out;
 }
 function print(c     , body         , human                )       {
   if (c.json) c.io.out(jsonOut(body));
@@ -545,6 +1496,697 @@ function slid(dir        , base        , s        , seen                        
 function storedFor(c     )                {
   return withSlide(c.dir, c.base, readCredentials(c.dir, c.io.err)[c.base] ?? null);
 }
+async function devKeyRead(c     , k     )               {
+  const app = tx(k.app);
+  if (!APP_ARG.test(app)) return k;
+  let base = c.base;
+  try {
+    if (typeof k.api === "string" && k.api) base = apiBase(k.api);
+  } catch {
+    return { ...k, note: `The Platform named no usable API for ${app}.` };
+  }
+  const api = base === c.base ? c.api() : c.apiAt(base);
+  const unread = (why        ) => ({ ...k, note: `Not read here: ${why}. The App's owner reads it with ${tx(k.show) || `glow migrate key show ${app} --api ${base}`}.` });
+  if (!api) return unread(`not signed in to ${base} (glow login --api ${base})`);
+  let keys       ;
+  try {
+    const b = await api.ok("GET", `/apps/${app}/migrate/keys`);
+    keys = Array.isArray(b.keys) ? b.keys : [];
+  } catch (error) {
+    if (!(error instanceof CliError)) throw error;
+    return unread(`${base} did not show ${app}'s keys (${error.message})`);
+  }
+  const dev = keys.find((x) => x?.env === "development") ?? null;
+  if (dev && dev.version !== null && dev.version !== undefined) {
+    const warn = dev.access === "not-admin" ? " Not system-admin: the runs cannot read records with it. Store a system-admin key." : "";
+    return { ...k, state: "done", at: dev.setAt ?? null, by: dev.setBy ?? null, where: `Secret Manager ${tx(dev.secret)}, version ${tx(dev.version)}`, note: `${tx(dev.gadgetApp)}'s development key.${warn}` };
+  }
+  return { ...k, state: "waiting", note: dev ? "A store did not finish: no version is recorded. Store the key again." : `No development key is stored for ${app}: the port's type snapshot and the rehearsal stop for it.` };
+}
+function keyStatusLine(k     )         {
+  const head = `${clean(k.env)} key on ${k.app ? clean(k.app) : "an App not created yet"}, for ${clean(k.for)}: ${clean(k.state)}`;
+  if (k.state === "done") return `${head} (${k.by ? `${clean(k.by)}, ` : ""}${k.at ? when(k.at) : "-"})${k.where ? `, ${clean(k.where)}` : ""}${k.note ? `. ${clean(k.note)}` : ""}`;
+  const note = k.note ? ` ${clean(k.note)}` : "";
+  const who = k.who && !note.includes(clean(k.who)) ? ` (${clean(k.who)})` : "";
+  return `${head}.${note}${k.command ? ` Stored with: ${clean(k.command)}${who}.` : ""}`;
+}
+const AUTO_USAGE =
+  'glow migrate auto <move> [--dir <checkout>] [--kit <dir>] [--name "<Name>" --plan starter|standard|business] [--store <dev store>] [--customer-data-requested] [--planned <file>] [--source-plan <file>] [--subscriptions <script>] [--until <step>] [--dry-run] [--json]';
+const AUTO_STEPS = ["assess", "survey", "provision", "port", "settings", "rehearse", "key", "cutover", "finish"]         ;
+const autoAssessOut = (bin        ) => join(`.${bin}`, "assess");
+const autoPortBranch = (move        ) => `move/${move}-port`;
+const AUTO_MAX_ROUNDS = AUTO_STEPS.length * 2 + 2;
+const AUTO_STOP_TITLE                               = {
+  "gadget-key": "the Gadget key",
+  "partner-link": "the Partner Link",
+  "customer-data": "the protected customer data request",
+  port: "the port's remaining items",
+  install: "the Install click",
+  owner: "the owner's Platform steps",
+  go: "the go at the sitting",
+  billing: "billing",
+  settings: "the settings and secrets a person enters",
+  person: "a person's step",
+};
+const OWNER_WHO = /\bPlatform's owner\b/;
+const keyOnApi = (command               , base        )                =>
+  command && /\bmigrate key set\b/.test(command) && !/(^|\s)--api(\s|=)/.test(command) ? `${command} --api ${base}` : command;
+const tx = (v         ) => (typeof v === "string" ? v : v === null || v === undefined ? "" : String(v));
+const autoWait = (w     , what         )           => ({ who: tx(w?.who) || "someone", what: tx(what ?? w?.what ?? w?.line ?? w?.why), command: w?.command ? tx(w.command) : null, page: w?.page ? tx(w.page) : null });
+async function autoCommand(c     , argv          , base         = c.base)                                                                     {
+  const out           = [];
+  const err           = [];
+  const io     = {
+    out: (l) => out.push(l),
+    err: (l) => err.push(l),
+    stdinIsTty: false,
+    stdoutIsTty: false,
+    readStdin: async () => Buffer.alloc(0),
+    prompt: async () => {
+      throw new CliError("glow migrate auto never answers a prompt meant for a person: run the command named here yourself.", 6);
+    },
+    openUrl() {},
+  };
+  const code = await c.again([...argv, "--json", "--api", base], io);
+  let json      = null;
+  for (let i = out.length - 1; i >= 0 && json === null; i--) {
+    try {
+      json = JSON.parse(out[i]);
+    } catch {}
+  }
+  return { code, out, err, json };
+}
+async function autoExec(c     , cmd        , args          , cwd        )                                                                                       {
+  const out           = [];
+  const all           = [];
+  const child = c.dev.spawn(cmd, args, { env: childEnv(c.env, {}), inherit: false, cwd, onLine: (l) => all.push(l), onStdout: (l) => out.push(l) });
+  const code = await child.exited;
+  return { code, out, all, error: child.startError() };
+}
+function autoKitName(info     )                                                                 {
+  const names = kitNames(info?.kit);
+  const bin = typeof info?.kit?.bin === "string" && /^[a-z0-9-]{1,60}$/.test(info.kit.bin) ? info.kit.bin : null;
+  return names.length && bin ? { names, bin, pinned: typeof info.kit.pinned === "string" ? info.kit.pinned : null } : null;
+}
+function autoKitWith(bin        , candidates                                 , sub        )                                                   {
+  for (const { root, pkg } of candidates) {
+    let p     ;
+    try {
+      p = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    } catch {
+      continue;
+    }
+    if (p?.name !== pkg) continue;
+    const rel = typeof p.bin === "string" ? p.bin : p.bin?.[bin];
+    if (typeof rel !== "string" || !existsSync(join(root, "dist", "cli", `${sub}.js`))) continue;
+    return { entry: join(root, rel), version: typeof p.version === "string" ? p.version : null };
+  }
+  return null;
+}
+const portingOpen = (text               ) => (text ?? "").split("\n").filter((l) => /^\s*[-*] \[ \]/.test(l));
+const portingLeft = (text               ) => portingOpen(text).length;
+const PORT_ADDRESS_ITEMS = ["Point the production Shopify app at the Platform", "Webhook subscriptions still deliver to Gadget", "No dev Shopify app config", "The dev app's address", "Dev webhook subscriptions"];
+const PORT_DEV_NAME_ITEM = "Name the dev Shopify app";
+const portAddressItem = (line        , flags          ) =>
+  /#port-shopify-config\)\)\s*$/.test(line) && [...PORT_ADDRESS_ITEMS, ...(flags.includes("--dev-name") ? [PORT_DEV_NAME_ITEM] : [])].some((t) => line.includes(`**${t}**`));
+const shellWord = (w        ) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", `'\\''`)}'`);
+const PORT_DEV_NAME_KIT = "0.21.0";
+function kitAtLeast(version               , min        )          {
+  const parse = (v        ) => /^(\d+)\.(\d+)\.(\d+)(-\S+)?$/.exec(v);
+  const a = version ? parse(version) : null;
+  const b = parse(min) ;
+  if (!a) return false;
+  for (let i = 1; i <= 3; i++) if (Number(a[i]) !== Number(b[i])) return Number(a[i]) > Number(b[i]);
+  return !a[4];
+}
+const devNameOk = (x         )              => typeof x === "string" && /^[^\s\p{Cc}](?:[^\p{Cc}\p{Zl}\p{Zp}]{0,98}[^\s\p{Cc}])?$/u.test(x);
+function portAddressArgs(port     , prod               , kit               )           {
+  const v = (x         , re        ) => (typeof x === "string" && re.test(x) ? x : null);
+  const topic = /^[a-z][a-z0-9]{2,19}-shopify-[a-z0-9]{8,32}$/;
+  const prodTopic = v(port?.pubsubTopic, topic);
+  const platformId = prodTopic ? null : v(prod, /^[a-z][a-z0-9]{2,19}$/);
+  const devClient = v(port?.devClientId, /^[a-f0-9]{32}$/);
+  const devUrl = v(port?.devUrl, /^https:\/\/[^/\s]+$/);
+  const devTopic = v(port?.devPubsubTopic, topic);
+  return [
+    ...(prodTopic ? ["--pubsub-topic", prodTopic] : platformId ? ["--platform-id", platformId] : []),
+    ...(devClient ? ["--dev-client-id", devClient] : []),
+    ...(devClient && devUrl ? ["--dev-url", devUrl] : []),
+    ...(devClient && devTopic ? ["--dev-pubsub-topic", devTopic] : []),
+    ...(devClient && devNameOk(port?.devName) && kitAtLeast(kit, PORT_DEV_NAME_KIT) ? ["--dev-name", port.devName] : []),
+  ];
+}
+function autoPlanOf(m     , steps       , until                     , o                 )                                                                   {
+  const name = tx(m.name);
+  const out                                                                   = [];
+  for (const st of steps) {
+    const step = tx(st.step)                ;
+    if (!AUTO_STEPS.includes(step)) continue;
+    if (st.state === "done") {
+      if (step === "cutover") out.push({ step: "billing", state: "-", runs: `reads ${tx(m.apps?.prod)}'s billing; starts nothing`, stops: [AUTO_STOP_TITLE.billing] });
+      if (step === until) break;
+      continue;
+    }
+    const p = (runs        , ...stops                ) => out.push({ step, state: tx(st.state), runs, stops: stops.map((k) => AUTO_STOP_TITLE[k]) });
+    switch (step) {
+      case "assess":
+        p(`the Kit's assess on ${o.dir}, then glow migrate record ${name} assess (exit 4 if the Kit cannot move something)`);
+        break;
+      case "survey":
+        p("nothing: a Platform operator surveys the Client's Shopify app", "person");
+        break;
+      case "port":
+        p(`the Kit's port on ${o.dir}, on the branch ${autoPortBranch(name)}, and a pull request in ${tx(m.repo)} it never merges`, "gadget-key", "port");
+        break;
+      case "provision":
+        p(`glow migrate provision ${name}`, "partner-link", "owner");
+        break;
+      case "key":
+        p("nothing: the production key is made in Gadget and typed by a person, before the cutover", "gadget-key");
+        break;
+      case "settings":
+        p(`glow migrate settings ${name} (with the assess inventory when the list is not uploaded yet)`, "settings");
+        break;
+      case "rehearse":
+        p(`glow migrate rehearse ${name} --dir ${o.dir}`, "gadget-key", "settings", "customer-data", "install");
+        break;
+      case "cutover":
+        p(`glow migrate cutover ${name} --plan-only: the checks and the plan, never the go`, "go");
+        out.push({ step: "billing", state: "-", runs: `reads the production App's billing; starts nothing`, stops: [AUTO_STOP_TITLE.billing] });
+        break;
+      case "finish":
+        p(`glow migrate finish ${name}: the checklist, as status`);
+        break;
+    }
+    if (step === until) break;
+  }
+  return out;
+}
+function autoLines(o             , plan                                )           {
+  if (plan) {
+    return [
+      `The plan for ${clean(o.move)} from where its record stands. Nothing was run.`,
+      ...table([["STEP", "STATE", "RUNS", "MAY STOP FOR"], ...plan.map((p) => [clean(p.step), clean(p.state), clean(p.runs), p.stops.map(clean).join("; ") || "-"])]),
+      "glow migrate auto never gives the go, types a key or a value, merges the port's pull request, starts a subscription or deploys.",
+    ];
+  }
+  const l = o.ran.map((r) => `${clean(r.step)}: ${clean(r.line)} (exit ${r.exit})`);
+  if (o.failed) {
+    l.push(`Failed: ${clean(o.failed.step)}, ${clean(o.failed.command)}, exit ${o.failed.exit}. Its own output:`, ...o.failed.output.map((x) => `  ${clean(x)}`));
+    l.push("Nothing after it was run. Fix what it says, then run glow migrate auto again: it carries on from the Move's record.");
+  } else if (o.stop) {
+    const w = o.stop;
+    l.push(`Stop: ${clean(w.title)} (${clean(w.step)}). Waiting on ${clean(w.who)}: ${clean(w.what)}`);
+    if (w.command) l.push(`  ${clean(w.command)}`);
+    if (w.page) l.push(`  ${clean(w.page)}`);
+    for (const a of w.also) l.push(`  Also waiting on ${clean(a.who)}: ${clean(a.what)}${a.command ? `\n    ${clean(a.command)}` : ""}${a.page ? `\n    ${clean(a.page)}` : ""}`);
+    l.push(`Run glow migrate auto ${clean(o.move)} again once that is done: it carries on from the Move's record.`);
+  } else if (o.reached) l.push(`Reached ${clean(o.reached)}: stopped there, as --until asked.`);
+  else if (o.finished) l.push(`The Move ${clean(o.move)} is finished.`);
+  return l;
+}
+async function migrateAuto(c     )                  {
+  if (c.args.rest !== null || c.args.positionals.length !== 1) throw usage(AUTO_USAGE);
+  const move = c.args.positionals[0];
+  if (!MOVE_NAME_ARG.test(move)) throw usage(`${clean(move)} is not a Move's name. ${AUTO_USAGE}`);
+  for (const f of ["name", "store", "planned", "source-plan", "subscriptions"]) notAKey(flag(c.args, f), "a flag's value");
+  const untilFlag = flag(c.args, "until");
+  if (untilFlag !== undefined && !(AUTO_STEPS                     ).includes(untilFlag)) throw usage(`--until is a step of the Move: ${AUTO_STEPS.join(", ")}.`);
+  const until = (untilFlag ?? null)                       ;
+  const plan = flag(c.args, "plan");
+  if (plan !== undefined && !["starter", "standard", "business"].includes(plan)) throw usage("--plan is starter, standard or business: the production App's plan, given to glow migrate provision.");
+  const dir = flag(c.args, "dir") ?? process.cwd();
+  const kitDir = flag(c.args, "kit");
+  const api = c.api();
+  const out              = { move, ran: [], stop: null, failed: null, reached: null, finished: false, exit: 0 };
+  const status = async () => api.ok("GET", `/moves/${move}`);
+  if (has(c.args, "dry-run")) {
+    const b = await status();
+    const p = autoPlanOf(b.move ?? {}, Array.isArray(b.steps) ? b.steps : [], until, { dir });
+    print(c, { ...out, dryRun: true, plan: p }, () => autoLines(out, p));
+    return 0;
+  }
+  const end = (code        ) => {
+    out.exit = code;
+    print(c, out, () => autoLines(out));
+    return code;
+  };
+  const stop = (kind              , step        , w          , also             = []) => {
+    out.stop = { kind, title: AUTO_STOP_TITLE[kind], step, ...w, also };
+    return end(6);
+  };
+  const failed = (step        , command        , exit        , output          ) => {
+    out.failed = { step, command, exit, output: output.slice(-60) };
+    return end(exit || 1);
+  };
+  const step = async (name        , argv          , line                                                        , base         ) => {
+    const r = await autoCommand(c, argv, base);
+    out.ran.push({ step: name, command: `glow ${argv.join(" ")}`, exit: r.code, line: line(r) });
+    return r;
+  };
+  const record = async (name        , state                               , where        , digest               , note               ) => {
+    const argv = ["migrate", "record", move, name, state, "--where", where.slice(0, 300), ...(digest ? ["--digest", digest] : []), ...(note ? ["--note", note.slice(0, 500)] : [])];
+    const r = await autoCommand(c, argv);
+    if (r.code !== 0) return failed(name, `glow ${argv.join(" ")}`, r.code, [...r.err, ...r.out]);
+    return null;
+  };
+  const checkout = async (m     )                                              => {
+    const url = await autoExec(c, "git", ["-C", dir, "config", "--get", "remote.origin.url"], dir);
+    const want = tx(m.repo).toLowerCase();
+    const got = (url.out[0] ?? "").trim().toLowerCase().replace(/\.git$/, "");
+    if (url.code !== 0 || !(got.endsWith(`github.com/${want}`) || got.endsWith(`github.com:${want}`)))
+      return { code: failed("checkout", `git -C ${dir} config --get remote.origin.url`, 2, [`${dir} is not a checkout of ${tx(m.repo)} (its origin is ${got || "not set"}). Give --dir <a checkout of ${tx(m.repo)}>.`]) };
+    const head = await autoExec(c, "git", ["-C", dir, "rev-parse", "HEAD"], dir);
+    return { sha: (head.out[0] ?? "").trim() };
+  };
+  const autoTypes = async (m     )                                               => {
+    const dev = tx(m.apps?.dev);
+    if (!APP_ARG.test(dev)) return { code: failed("port", `glow migrate status ${move}`, 1, [`${move} has no Dev App yet, and the port's type snapshot is taken on it. Provision comes first.`]) };
+    const info = await api.call("GET", `/moves/${move}/rehearsal`);
+    if (info.status < 200 || info.status >= 300) return { code: failed("port", `GET /moves/${move}/rehearsal`, 1, [clean(info.body?.message ?? `HTTP ${info.status}`)]) };
+    let base        ;
+    try {
+      base = (await settingsApi(c, info.body ?? {}, "dev", dev)).base;
+    } catch (e) {
+      return { code: failed("port", `glow migrate run ${dev} types`, 1, [e instanceof Error ? e.message : String(e)]) };
+    }
+    const argv = ["migrate", "run", dev, "types"];
+    const r = await step("port", argv, (r) => (r.code === 0 ? "took the Source's type snapshot" : r.code === 6 ? "the type snapshot waits on a person" : "the type snapshot did not finish"), base);
+    if (r.code === 6 && r.json?.stopped) {
+      const w = r.json.waitingOn;
+      const kind               = /\bmigrate key set\b/.test(tx(w?.command)) ? "gadget-key" : OWNER_WHO.test(tx(w?.who)) ? "owner" : "person";
+      return { code: stop(kind, "port", { ...autoWait(w, tx(r.json.message)), command: keyOnApi(w?.command ? tx(w.command) : null, base) }) };
+    }
+    const run = tx(r.json?.run?.id);
+    if (r.code !== 0 || !MIGRATE_RUN_ID.test(run)) return { code: failed("port", `glow ${argv.join(" ")}`, r.code || 1, [...r.err, ...r.out]) };
+    const rep = await autoCommand(c, ["migrate", "runs", dev, run, "--report"], base);
+    const report = rep.json?.report;
+    if (rep.code !== 0 || !report || typeof report !== "object" || typeof report.models !== "object")
+      return { code: failed("port", `glow migrate runs ${dev} ${run} --report`, rep.code || 1, [`${run} completed, but its report is not a type snapshot.`, ...rep.err]) };
+    return { text: `${JSON.stringify(report, null, 2)}\n` };
+  };
+  let kitNamed                                            ;
+  const kitName = async () => (kitNamed === undefined ? (kitNamed = autoKitName(await api.ok("GET", `/moves/${move}/rehearsal`))) : kitNamed);
+  const kitCandidates = (kit                                             ) =>
+    (kitDir ? [kitDir, dir] : [dir]).flatMap((d) => kit.names.flatMap((pkg) => [{ root: d, pkg }, { root: join(d, "node_modules", pkg), pkg }]));
+  const kitFor = async (sub                   , stepName        )                                                                        => {
+    const kit = await kitName();
+    if (!kit) return { code: failed(stepName, `the Kit's ${sub}`, 3, ["The Platform did not name the Kit this step runs; nothing was run."]) };
+    const candidates = kitCandidates(kit);
+    const found = autoKitWith(kit.bin, candidates, sub);
+    if (!found)
+      return {
+        code: failed(stepName, `${kit.bin} ${sub}`, 3, [
+          `No Kit with ${sub} was found (looked for ${kit.names.join(" or ")} in ${[...new Set(candidates.map((c) => c.root))].join(", ")}). ${sub} comes in a Kit later than the one the Platform pins${kit.pinned ? ` (${kit.pinned})` : ""}.`,
+          `Give --kit <a folder with that Kit>, or run ${kit.bin} ${sub} yourself and record it with glow migrate record ${move} ${stepName} done --where <where its report is>. Nothing was run.`,
+        ]),
+      };
+    return { entry: found.entry, version: found.version };
+  };
+  const portKitVersion = async () => {
+    const kit = await kitName();
+    return kit ? (autoKitWith(kit.bin, kitCandidates(kit), "port")?.version ?? null) : null;
+  };
+  const sha256 = (b                 ) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
+  const lastRun = new Map                ();
+  for (let round = 0; round < AUTO_MAX_ROUNDS; round++) {
+    const b = await status();
+    const m = b.move ?? {};
+    const steps        = Array.isArray(b.steps) ? b.steps : [];
+    const at = (n        ) => steps.find((x) => x.step === n) ?? null;
+    if (until && at(until)?.state === "done") {
+      out.reached = until;
+      return end(0);
+    }
+    const next = steps.find((x) => x.state !== "done") ?? null;
+    const name = tx(next?.step);
+    if (next && lastRun.get(name) === 0 && !["port", "cutover", "finish"].includes(name))
+      return failed(name, out.ran.filter((r) => r.step === name).at(-1)?.command ?? name, 1, [`${name}'s command ended 0, but the Move does not record ${name} as done (it is ${tx(next.state)}). Read glow migrate status ${move}.`]);
+    if (next?.state === "failed" && !["assess", "port", "key"].includes(name)) {
+      return failed(name, tx(next.command) || `glow migrate status ${move}`, 1, [
+        `${tx(next.title) || name} failed${next.at ? ` (${when(next.at)}${next.by ? `, ${tx(next.by)}` : ""})` : ""}${next.note ? `: ${tx(next.note)}` : "."}`,
+        `glow migrate auto does not run a step that failed, nor anything after it. Fix it, then run ${tx(next.command) || "its command"} yourself; auto carries on once the Move records it done.`,
+      ]);
+    }
+    if (!next || name === "finish") {
+      const cut = at("cutover");
+      const prod = tx(m.apps?.prod);
+      if (cut?.state === "done" && APP_ARG.test(prod)) {
+        const r = await api.call("GET", `/apps/${prod}/billing`);
+        const bill = r.body ?? {};
+        const live = r.status >= 200 && r.status < 300 && (bill.billingMode === "external" || (typeof bill.subscription === "string" && bill.subscription));
+        out.ran.push({ step: "billing", command: `glow billing status ${prod}`, exit: live ? 0 : 6, line: live ? `${prod} is billed (${bill.billingMode === "external" ? "invoice-billed" : tx(bill.subscription)})` : `${prod} has no subscription yet` });
+        if (!live)
+          return stop("billing", "billing", {
+            who: "the Platform's owner",
+            what: `start ${prod}'s subscription now that it serves its merchants. glow migrate auto never starts one: it charges the Client's card, so it is the owner's alone.${r.status >= 300 ? ` (This session could not read ${prod}'s billing: ${clean(r.body?.message ?? `HTTP ${r.status}`)}.)` : ""}`,
+            command: `glow billing subscribe ${prod}`,
+            page: null,
+          });
+      }
+      if (!next) {
+        out.finished = true;
+        return end(0);
+      }
+    }
+    if (!next) break;
+    lastRun.set(name, -1);
+    switch (name                ) {
+      case "assess": {
+        const co = await checkout(m);
+        if ("code" in co) return co.code;
+        const k = await kitFor("assess", "assess");
+        if ("code" in k) return k.code;
+        const r = await autoExec(c, process.execPath, [k.entry, "assess", dir], dir);
+        const cmd = `the Kit's assess ${dir}`;
+        const outDir = autoAssessOut((await kitName()) .bin);
+        out.ran.push({ step: "assess", command: cmd, exit: r.code ?? 1, line: r.code === 0 ? "the Kit can move it" : r.code === 4 ? "the Kit found something it does not support" : "ended badly" });
+        const inv = readText(join(dir, outDir, "inventory.json"));
+        const where = `${tx(m.repo)} at ${co.sha.slice(0, 12)}: ${join(outDir, "report.md")}`;
+        if (r.code === 0 && inv !== null) {
+          const e = await record("assess", "done", where, sha256(inv), null);
+          if (e !== null) return e;
+          lastRun.set(name, 0);
+          continue;
+        }
+        if (r.code === 4) {
+          const e = await record("assess", "failed", where, inv === null ? null : sha256(inv), `not supported by the Kit: read ${join(outDir, "report.md")} in the checkout`);
+          if (e !== null) return e;
+        }
+        return failed("assess", cmd, r.code ?? 1, [...(r.error ? [`could not start: ${r.error}`] : []), ...r.all, ...(r.code === 0 ? [`It wrote no ${join(outDir, "inventory.json")}.`] : [])]);
+      }
+      case "survey":
+      case "key": {
+        const w = next.waitingOn ?? { who: "a Platform operator", command: next.command, page: null };
+        const what =
+          name === "key"
+            ? `the rehearsal has passed, and the cutover needs the production key: make a system-admin key for ${tx(m.sourceApp)}'s production environment in Gadget's editor and type it at the hidden prompt (or on an Invitation page). Nobody else may see it.${next.note ? ` ${tx(next.note)}` : ""}`
+            : tx(next.note ?? next.title ?? "survey the Client's Shopify app and record it on the Move");
+        return stop(name === "key" ? "gadget-key" : "person", name, autoWait(w, what));
+      }
+      case "port": {
+        const co = await checkout(m);
+        if ("code" in co) return co.code;
+        const repo = tx(m.repo);
+        const branch = autoPortBranch(move);
+        const gh = async (args          ) => autoExec(c, "gh", args, dir);
+        const git = async (...args          ) => autoExec(c, "git", ["-C", dir, ...args], dir);
+        const view = await gh(["repo", "view", repo, "--json", "defaultBranchRef"]);
+        let def = "";
+        try {
+          def = tx(JSON.parse(view.out.join("\n")).defaultBranchRef?.name);
+        } catch {}
+        if (view.code !== 0 || !def) return failed("port", `gh repo view ${repo}`, view.code || 1, [...(view.error ? [`gh could not start: ${view.error}`] : []), ...view.all]);
+        if (def === branch) return failed("port", `gh repo view ${repo}`, 1, [`${repo}'s default branch is ${branch}, the port's own branch: nothing is pushed to a default branch.`]);
+        const listed = await gh(["pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--json", "url,state,mergeCommit"]);
+        let prs        = [];
+        try {
+          prs = JSON.parse(listed.out.join("\n"));
+        } catch {}
+        if (listed.code !== 0 || !Array.isArray(prs)) return failed("port", `gh pr list --repo ${repo} --head ${branch}`, listed.code || 1, listed.all);
+        const pr = prs.find((p) => p.state === "OPEN") ?? prs.find((p) => p.state === "MERGED") ?? prs[0] ?? null;
+        const finish = `${branch}-finish`;
+        const porting = async (ref        ) => {
+          if ((await git("fetch", "--quiet", "origin", ref)).code !== 0) return null;
+          const r = await git("show", `origin/${ref}:PORTING.md`);
+          return r.code === 0 ? r.out.join("\n") : null;
+        };
+        let addressed                  = null;
+        const addresses = async () => {
+          if (addressed) return addressed;
+          const r = await api.call("GET", `/moves/${move}/rehearsal`);
+          return (addressed = r.status >= 200 && r.status < 300 ? portAddressArgs(r.body?.port, m.apps?.prod ? tx(m.apps.prod) : null, await portKitVersion()) : []);
+        };
+        const unaddressed = async (text               , url        , on                                    )                         => {
+          const open = portingOpen(text);
+          if (!open.length) return null;
+          const flags = await addresses();
+          const bin = (await kitName())?.bin;
+          if (!flags.length || !bin || !open.every((l) => portAddressItem(l, flags))) return null;
+          const cmd = `npx ${bin} port . ${flags.map(shellWord).join(" ")}`;
+          const what = `the ${open.length} item(s) left in PORTING.md are the Shopify configs' addresses${flags.includes("--dev-name") ? " and the dev Shopify app's name" : ""}, which the port was not given then and provisioning has made since.`;
+          return stop("port", "port", {
+            who: "an agent (or the App's developer), then the App's maintainer",
+            what: on.fresh
+              ? `${what} On a new branch from the default branch (${def}), ${on.branch}, run ${cmd} in the App's checkout, tick the items it resolved, push that branch and open a pull request into ${def}: the App's maintainer reviews and merges it (glow migrate auto never merges, and nothing is pushed to ${def}).`
+              : `${what} On the branch ${on.branch}, run ${cmd} in the App's checkout, tick the items it resolved and push. Then the App's maintainer reviews and merges ${url}: glow migrate auto never merges it.`,
+            command: on.fresh ? `git switch -c ${on.branch} origin/${def} && ${cmd}` : `git fetch origin ${on.branch} && git switch ${on.branch} && git merge --ff-only origin/${on.branch} && ${cmd}`,
+            page: url,
+          });
+        };
+        const left = (n        , url        , on = branch) =>
+          stop("port", "port", {
+            who: n ? "an agent (or the App's developer), then the App's maintainer" : "the App's maintainer",
+            what: n
+              ? `finish the ${n} item(s) left in PORTING.md on the branch ${on}, each with its file and line: tick each one done and push. Then the App's maintainer reviews and merges ${url}: glow migrate auto never merges it.`
+              : `review and merge ${url}${on === branch ? ", the port" : `, which finishes the items the port left open`}: glow migrate auto never merges it.`,
+            command: n ? "PORTING.md, in the App's checkout" : null,
+            page: url,
+          });
+        const noteLeft = async (where        , text               , note        ) => {
+          if (tx(next.note) === note) return;
+          const argv = ["migrate", "record", move, "port", "waiting", "--where", where.slice(0, 300), ...(text === null ? [] : ["--digest", sha256(text)]), "--note", note.slice(0, 500)];
+          const r = await autoCommand(c, argv);
+          if (r.code !== 0) out.ran.push({ step: "port", command: `glow ${argv.join(" ")}`, exit: r.code, line: "the port's count of items left was not recorded" });
+        };
+        const mergedOpen = async (n        , text        , url        , at               ) => {
+          const read = at ? `on ${def} at ${at.slice(0, 12)}` : `at the merge commit of ${url} (PORTING.md could not be read on ${def})`;
+          const listed = await gh(["pr", "list", "--repo", repo, "--head", finish, "--state", "open", "--json", "url,state"]);
+          let fu                = null;
+          try {
+            const found = (JSON.parse(listed.out.join("\n"))         ).find((p) => p?.state === "OPEN");
+            if (found && /^https:\/\/\S+$/.test(tx(found.url))) fu = tx(found.url);
+          } catch {
+            fu = "";
+          }
+          if (listed.code !== 0 || fu === "") return failed("port", `gh pr list --repo ${repo} --head ${finish}`, listed.code || 1, listed.all);
+          if (fu) {
+            const ft = await porting(finish);
+            if (ft === null)
+              return failed("port", `git show origin/${finish}:PORTING.md`, 1, [
+                `${url} was merged with ${n} item(s) open in PORTING.md ${read}, and the pull request ${fu} that finishes them is open, but its PORTING.md could not be read on the branch ${finish}, so nothing shows what is left on it. The port is not recorded done and nothing after it runs.`,
+                `Check that the branch ${finish} carries PORTING.md and that this checkout can fetch ${repo}, then run glow migrate auto again.`,
+              ]);
+            const k = portingLeft(ft);
+            if (!k) return left(0, fu, finish);
+            const addr = await unaddressed(ft, fu, { branch: finish, fresh: false });
+            if (addr !== null) return addr;
+            return stop("port", "port", {
+              who: "an agent (or the App's developer), then the App's maintainer",
+              what: `the port ${url} was merged with items open, and ${n} are still open in PORTING.md ${read}. The pull request ${fu} on the branch ${finish} finishes them and has ${k} left: finish them there, each with its file and line, tick each one done and push. Then the App's maintainer reviews and merges ${fu}: glow migrate auto never merges it.`,
+              command: "PORTING.md, in the App's checkout",
+              page: fu,
+            });
+          }
+          const addr = await unaddressed(text, url, { branch: finish, fresh: true });
+          if (addr !== null) return addr;
+          return stop("port", "port", {
+            who: "an agent (or the App's developer), then the App's maintainer",
+            what: `the port ${url} was merged with items open, and ${n} are still open in PORTING.md ${read}, each with its file and line. Finish them on a new branch from ${def}, ${finish}: tick each one done, push that branch and open a pull request into ${def}. The App's maintainer reviews and merges it: glow migrate auto never merges, and nothing is pushed to ${def}.`,
+            command: `git switch -c ${finish} origin/${def}`,
+            page: url,
+          });
+        };
+        if (pr?.state === "MERGED") {
+          const oid = /^[0-9a-f]{40}$/.test(tx(pr.mergeCommit?.oid)) ? tx(pr.mergeCommit.oid) : null;
+          let text                = null;
+          if (oid) {
+            await git("fetch", "--quiet", "origin", def);
+            const r = await git("show", `${oid}:PORTING.md`);
+            if (r.code === 0) text = r.out.join("\n");
+          }
+          text ??= await porting(branch);
+          if (text === null)
+            return failed("port", `git show ${oid ?? `origin/${branch}`}:PORTING.md`, 1, [
+              `${tx(pr.url)} is merged, but its PORTING.md could not be read${oid ? ` at its merge commit ${oid.slice(0, 12)}` : ""} or on the branch ${branch}, so nothing shows the items in it were finished. The port is not recorded done and nothing after it runs.`,
+              `Check that the merged pull request carries PORTING.md and that this checkout can fetch ${repo}, then run glow migrate auto again.`,
+            ]);
+          const n = portingLeft(text);
+          if (!n) {
+            const e = await record("port", "done", tx(pr.url), sha256(text), "merged; PORTING.md has no item left");
+            if (e !== null) return e;
+            out.ran.push({ step: "port", command: `gh pr list --repo ${repo} --head ${branch}`, exit: 0, line: `${tx(pr.url)} is merged with nothing left in PORTING.md` });
+            lastRun.set(name, 0);
+            continue;
+          }
+          let at                = null;
+          let head                = null;
+          if ((await git("fetch", "--quiet", "origin", def)).code === 0) {
+            const sha = (await git("rev-parse", "--verify", "--quiet", `refs/remotes/origin/${def}^{commit}`)).out[0]?.trim() ?? "";
+            const r = /^[0-9a-f]{40}$/.test(sha) ? await git("show", `${sha}:PORTING.md`) : null;
+            if (r?.code === 0) [at, head] = [sha, r.out.join("\n")];
+          }
+          if (at !== null && head !== null) {
+            const where = `https://github.com/${repo}/blob/${at}/PORTING.md`;
+            const m2 = portingLeft(head);
+            if (!m2) {
+              const e = await record("port", "done", where, sha256(head), `${tx(pr.url)} was merged with ${n} item(s) open; PORTING.md on ${def} at ${at.slice(0, 12)} has no item left`);
+              if (e !== null) return e;
+              out.ran.push({ step: "port", command: `git show origin/${def}:PORTING.md`, exit: 0, line: `${tx(pr.url)} was merged with ${n} item(s) open, and ${def} at ${at.slice(0, 12)} has nothing left in PORTING.md` });
+              lastRun.set(name, 0);
+              continue;
+            }
+            await noteLeft(where, head, `${m2} item(s) left in PORTING.md on ${def} at ${at.slice(0, 12)}; ${tx(pr.url)} was merged with ${n} open`);
+            return mergedOpen(m2, head, tx(pr.url), at);
+          }
+          await noteLeft(tx(pr.url), text, `${n} item(s) left in PORTING.md at the merge commit of ${tx(pr.url)}; PORTING.md could not be read on ${def}`);
+          return mergedOpen(n, text, tx(pr.url), null);
+        }
+        if (pr?.state === "OPEN") {
+          const text = await porting(branch);
+          const n = portingLeft(text);
+          out.ran.push({ step: "port", command: `gh pr list --repo ${repo} --head ${branch}`, exit: 6, line: `${tx(pr.url)} is open, ${n} item(s) left in PORTING.md on the branch ${branch}` });
+          if (text !== null) await noteLeft(tx(pr.url), text, `${n} item(s) left in PORTING.md on the branch ${branch}`);
+          return (n ? await unaddressed(text, tx(pr.url), { branch, fresh: false }) : null) ?? left(n, tx(pr.url));
+        }
+        if (pr)
+          return stop("port", "port", {
+            who: "the App's maintainer",
+            what: `the port's pull request ${tx(pr.url)} was closed without a merge. Reopen it, or delete the branch ${branch} in ${repo} for glow migrate auto to port again.`,
+            command: null,
+            page: tx(pr.url),
+          });
+        const k = await kitFor("port", "port");
+        if ("code" in k) return k.code;
+        let types                                               = REHEARSE_TYPES.filter((f) => existsSync(join(dir, f))).map((file) => ({ file, text: null }))[0] ?? null;
+        if (!types) {
+          const got = await autoTypes(m);
+          if ("code" in got) return got.code;
+          types = { file: "types.json", text: got.text };
+        }
+        const own = `.${(await kitName()) .bin}`;
+        const dirty = (await git("status", "--porcelain")).out.filter((l) => l.trim() && !l.slice(3).startsWith(`${own}/`));
+        if (dirty.length) return failed("port", `git -C ${dir} status`, 1, [`The checkout has changes of its own, which the port's commit would take with it. Commit or set them aside first:`, ...dirty.slice(0, 20)]);
+        const cur = (await git("rev-parse", "--abbrev-ref", "HEAD")).out[0]?.trim();
+        if (cur !== branch) {
+          const sw = await git("switch", "-c", branch);
+          if (sw.code !== 0) {
+            const again = await git("switch", branch);
+            if (again.code !== 0) return failed("port", `git switch -c ${branch}`, again.code ?? 1, [...sw.all, ...again.all]);
+          }
+        }
+        if (types.text !== null) writeFileSync(join(dir, types.file), types.text);
+        const args = [k.entry, "port", dir, "--types", types.file, ...(m.shopify?.clientId ? ["--client-id", tx(m.shopify.clientId)] : []), ...(m.apps?.prod ? ["--app", tx(m.apps.prod)] : []), ...(await addresses())];
+        const r = await autoExec(c, process.execPath, args, dir);
+        out.ran.push({ step: "port", command: `the Kit's port ${dir}`, exit: r.code ?? 1, line: r.code === 0 ? "wrote the mechanical edits and PORTING.md" : "ended badly" });
+        if (r.code !== 0) return failed("port", `the Kit's port ${dir}`, r.code ?? 1, [...(r.error ? [`could not start: ${r.error}`] : []), ...r.all]);
+        const add = await git("add", "-A");
+        if (add.code !== 0) return failed("port", "git add -A", add.code ?? 1, add.all);
+        const keep = await git("rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", own);
+        if (keep.code !== 0) return failed("port", `git rm --cached ${own}`, keep.code ?? 1, keep.all);
+        if ((await git("diff", "--cached", "--quiet")).code === 0) return failed("port", `the Kit's port ${dir}`, 1, ["The port changed nothing, so there is nothing to propose. Read PORTING.md in the checkout."]);
+        const commit = await git("commit", "--quiet", "-m", `Port to the Kit for the Move ${move}`, "-m", "The mechanical half of the move, written by the Kit's port. PORTING.md lists what is left, each with its file and line.");
+        if (commit.code !== 0) return failed("port", "git commit", commit.code ?? 1, commit.all);
+        const push = await git("push", "--quiet", "origin", `HEAD:refs/heads/${branch}`);
+        if (push.code !== 0) return failed("port", `git push origin ${branch}`, push.code ?? 1, push.all);
+        const text = readText(join(dir, "PORTING.md"));
+        const n = portingLeft(text);
+        const made = await gh([
+          "pr", "create", "--repo", repo, "--head", branch, "--base", def,
+          "--title", `Port to the Kit for the Move ${move}`,
+          "--body", `The mechanical half of the move, written by the Kit's port. PORTING.md lists the ${n} item(s) left, each with its file and line: an agent finishes them on this branch, and a person reviews and merges it. glow migrate auto opened it and never merges it.`,
+        ]);
+        const url = made.out.map((l) => l.trim()).filter((l) => /^https:\/\/\S+$/.test(l)).at(-1);
+        if (made.code !== 0 || !url) return failed("port", `gh pr create --repo ${repo} --head ${branch}`, made.code || 1, made.all);
+        out.ran.push({ step: "port", command: `gh pr create --repo ${repo} --head ${branch} --base ${def}`, exit: 0, line: `opened ${url}` });
+        const e = await record("port", "waiting", url, text === null ? null : sha256(text), `${n} item(s) left in PORTING.md on the branch ${branch}`);
+        if (e !== null) return e;
+        return left(n, url);
+      }
+      case "provision": {
+        const argv = ["migrate", "provision", move, ...(flag(c.args, "name") !== undefined ? ["--name", flag(c.args, "name") ] : []), ...(plan ? ["--plan", plan] : [])];
+        const r = await step("provision", argv, (r) => (r.code === 0 ? "the App pair is made" : r.code === 6 ? `waiting at ${tx(r.json?.step)}` : "stopped"));
+        if (r.code === 6) {
+          const stops        = Array.isArray(r.json?.stops) ? r.json.stops : [];
+          const [first, ...rest] = stops.map((x) => autoWait(x));
+          const kind               = r.json?.step === "link" ? "partner-link" : stops.length && stops.every((x) => OWNER_WHO.test(tx(x.who))) ? "owner" : "person";
+          return stop(kind, "provision", first ?? autoWait(null, tx(r.json?.message)), rest);
+        }
+        if (r.code !== 0) return failed("provision", `glow ${argv.join(" ")}`, r.code, [...r.err, ...r.out, ...(/name_required|plan_required/.test(r.err.join(" ")) ? [`Give glow migrate auto ${move} --name "<Name>" --plan starter|standard|business for the first provision.`] : [])]);
+        lastRun.set(name, 0);
+        continue;
+      }
+      case "settings": {
+        const kit = next.state === "not-started" ? await kitName() : null;
+        const inv = kit ? join(dir, autoAssessOut(kit.bin), "inventory.json") : null;
+        const argv = ["migrate", "settings", move, ...(inv && existsSync(inv) ? ["--inventory", inv] : [])];
+        const r = await step("settings", argv, (r) => (r.code === 0 ? "every name has its value" : r.code === 6 ? "values still to enter" : "stopped"));
+        if (r.code === 6) return stop("settings", "settings", autoWait(r.json?.next, tx(r.json?.next?.line ?? next.note)));
+        if (r.code !== 0) return failed("settings", `glow ${argv.join(" ")}`, r.code, [...r.err, ...r.out]);
+        lastRun.set(name, 0);
+        continue;
+      }
+      case "rehearse": {
+        const store = flag(c.args, "store");
+        const argv = ["migrate", "rehearse", move, "--dir", dir, ...(store ? ["--store", store] : []), ...(has(c.args, "customer-data-requested") ? ["--customer-data-requested"] : [])];
+        const r = await step("rehearse", argv, (r) => (r.code === 0 ? "passed, recorded on the Move" : r.code === 6 ? "stopped for a person" : "did not pass"));
+        if (r.code === 6) {
+          const res = r.json?.result ?? {};
+          const w = autoWait(res, tx(res.why));
+          const kind               = /--customer-data-requested/.test(tx(res.command))
+            ? "customer-data"
+            : /\bmigrate key set\b/.test(tx(res.command))
+              ? "gadget-key"
+            : /hidden prompt|settings/.test(tx(res.who) + tx(res.command))
+              ? "settings"
+              : /development store/.test(tx(res.who)) && /Install the App/.test(tx(res.why))
+                ? "install"
+                : OWNER_WHO.test(tx(res.who)) || /\bthe owner\b/.test(tx(res.who))
+                  ? "owner"
+                  : "person";
+          if (kind === "customer-data") w.command = `glow migrate auto ${move} --customer-data-requested (once it is requested)`;
+          return stop(kind, "rehearse", w);
+        }
+        if (r.code !== 0) return failed("rehearse", `glow ${argv.join(" ")}`, r.code, [...r.err, ...r.out]);
+        lastRun.set(name, 0);
+        continue;
+      }
+      case "cutover": {
+        const st = await api.ok("GET", `/moves/${move}/cutover`);
+        const owner = (more        ) => ({
+          who: "the Platform's owner, in a terminal, signed in as themselves",
+          what: more,
+          command: `glow migrate cutover ${move}${flag(c.args, "planned") ? ` --planned ${flag(c.args, "planned")}` : " --planned <file>"} --dir ${dir}`,
+          page: null,
+        });
+        if (st.go) {
+          out.ran.push({ step: "cutover", command: `GET /moves/${move}/cutover`, exit: 6, line: `the go was given (${tx(st.go.by)}, ${when(st.go.at)}): the sitting is the owner's` });
+          return stop("go", "cutover", owner(`the go was given; the sitting after it is the owner's to carry on (${tx(st.line)}). glow migrate auto runs nothing after the go, and never the release that points Shopify at the Platform.`));
+        }
+        const argv = ["migrate", "cutover", move, "--plan-only", "--dir", dir];
+        for (const f of ["planned", "source-plan", "subscriptions"]) if (flag(c.args, f) !== undefined) argv.push(`--${f}`, flag(c.args, f) );
+        const r = await step("cutover", argv, (r) => (r.json?.ready === true ? `ready: the plan ${tx(r.json?.plan?.digest)} is printed` : "not ready"));
+        if (r.code === 6 && r.json?.ready === true)
+          return stop("go", "cutover", owner(`the sitting is ready and its plan is printed (glow migrate cutover ${move} --plan-only shows it again). The go is the owner's alone: they read the plan and type the go at the terminal. glow migrate auto never gives it.`));
+        if (r.code === 6) {
+          const bad        = (Array.isArray(r.json?.plan?.checks) ? r.json.plan.checks : []).filter((x     ) => !x.ok);
+          const [first, ...rest] = bad.map((x) => autoWait({ who: x.who ?? "the operator", command: x.command }, `${tx(x.name)}: ${tx(x.line)}`));
+          const kind               = bad.length && bad.every((x) => OWNER_WHO.test(tx(x.who))) ? "owner" : "person";
+          return stop(kind, "cutover", first ?? autoWait(null, "the sitting is not ready; glow migrate cutover --plan-only says why"), rest);
+        }
+        if (r.code !== 0) return failed("cutover", `glow ${argv.join(" ")}`, r.code, [...r.err, ...r.out]);
+        lastRun.set(name, 0);
+        continue;
+      }
+      case "finish": {
+        const argv = ["migrate", "finish", move];
+        const r = await step("finish", argv, (r) => tx(r.json?.line) || (r.code === 0 ? "finished" : "waiting"));
+        if (r.code === 0) {
+          out.finished = true;
+          return end(0);
+        }
+        if (r.code === 6) {
+          const items        = Array.isArray(r.json?.items) ? r.json.items : [];
+          const waits = items.filter((i) => i.state === "waiting").map((i) => autoWait(i.waitingOn ?? { who: "time: nobody can hurry it" }, `${tx(i.item)}: ${tx(i.line)}`));
+          const [first, ...rest] = waits;
+          return stop("person", "finish", first ?? autoWait(null, tx(r.json?.line)), rest);
+        }
+        return failed("finish", `glow ${argv.join(" ")}`, r.code, [...r.err, ...r.out]);
+      }
+    }
+  }
+  return failed("auto", `glow migrate auto ${move}`, 1, ["The Move went round more times than it has steps; glow migrate status says where it stands."]);
+}
 const CHECKOUT_FILES                                               = null;
 const inCheckout = (rel                    )                => (rel ? fileURLToPath(new URL(rel, import.meta.url)) : null);
 export const DEVSLOTS_FILE = inCheckout(CHECKOUT_FILES?.devslots);
@@ -607,18 +2249,26 @@ export function processDevDeps()          {
   return {
     spawn(cmd, args, o) {
       let err                = null;
-      const child = spawn(cmd, args, { env: o.env, stdio: o.inherit ? "inherit" : ["ignore", "pipe", "pipe"] });
+      const child = spawn(cmd, args, { env: o.env, stdio: o.inherit ? "inherit" : ["ignore", "pipe", "pipe"], ...(o.cwd ? { cwd: o.cwd } : {}) });
       if (!o.inherit) {
         for (const s of [child.stdout, child.stderr]) {
           let buf = "";
+          const line = (l        ) => {
+            o.onLine?.(l);
+            if (s === child.stdout) o.onStdout?.(l);
+          };
           s?.on("data", (d        ) => {
             buf += d.toString("utf8");
             let i        ;
             while ((i = buf.indexOf("\n")) >= 0) {
-              o.onLine?.(buf.slice(0, i));
+              line(buf.slice(0, i));
               buf = buf.slice(i + 1);
             }
             if (buf.length > 8192) buf = buf.slice(-4096);
+          });
+          if (o.onStdout) s?.on("end", () => {
+            if (buf) line(buf);
+            buf = "";
           });
         }
       }
@@ -1591,14 +3241,13 @@ export const COMMANDS            = [
               ? `It replaces session ${clean(prev.session)}, now ended.`
               : `It replaces session ${clean(prev.session)}, which could not be ended from here: glow sessions revoke ${clean(prev.session)}.`;
         }
-        print(c, { ...b, token: undefined, stored: join(c.dir, "credentials.json"), replaced }, () => [
+        print(c, { ...b, token: undefined, packages: undefined, stored: join(c.dir, "credentials.json"), replaced }, () => [
           `Signed in to ${c.base} as ${clean(b.login)} until ${when(b.expiresAt)} (session ${clean(b.session)}).`,
           ...(replaced ? [replaced] : []),
           `Stored in ${join(c.dir, "credentials.json")} (mode 0600).`,
           ...((b.apps ?? []).length ? table([["APP", "ROLE"], ...(b.apps ?? []).map((a     ) => [clean(a.app), clean(a.role)])]) : ["No App role yet."]),
           ...(b.invitationPending ? ["You hold an invitation to the developer preview: accept it with glow invite accept <code>."] : []),
           ...(Array.isArray(b.creatorOf) && b.creatorOf.length ? [`You may create Apps for ${b.creatorOf.map(clean).join(", ")}: glow app create "<Name>".`] : []),
-          ...(b.packages?.granted === false ? [`Note: ${clean(b.packages.message)}`] : []),
         ]);
         if (!c.json) {
           const due           = await c
@@ -1654,26 +3303,36 @@ export const COMMANDS            = [
     flags: [],
     async run(c) {
       const b = await c.api().ok("GET", "/whoami");
-      print(c, b, () => [
+      print(c, { ...b, packages: undefined }, () => [
         b.kind === "token"
-          ? `GLOW_TOKEN ${clean(b.token?.name)} (${clean(b.id)}), created by ${clean(b.login)}: ${clean(b.token?.role)} on ${clean(b.token?.app)} at most, until ${when(b.expiresAt)}.`
+          ? b.token?.agent
+            ? `Agent token ${clean(b.token?.name)} (${clean(b.id)}), created by ${clean(b.login)}: on ${clean(b.token?.app)} only, ${b.token.agent.grants?.length ? `reads and may ${b.token.agent.grants.map(clean).join(" and ")}` : "read only"}, until ${when(b.expiresAt)}.`
+            : `GLOW_TOKEN ${clean(b.token?.name)} (${clean(b.id)}), created by ${clean(b.login)}: ${clean(b.token?.role)} on ${clean(b.token?.app)} at most, until ${when(b.expiresAt)}.`
           : `${clean(b.login)} (GitHub user ${clean(b.githubUserId)}), session ${clean(b.id)} until ${when(b.expiresAt)}${b.endsBy ? `, kept 30 days past each use, but never past ${when(b.endsBy)} (then glow login)` : ""}.`,
         ...table([["APP", "ROLE", ""], ...(b.apps ?? []).map((a     ) => [clean(a.id), clean(a.role), clean(a.note ?? "")])]),
         `Roles are read from GitHub at most every ${every(Number(b.permissionTtlSeconds))} (write: developer; maintain or admin: maintainer).`,
-        ...(b.packages?.granted === false ? [`Note: ${clean(b.packages.message)}`] : []),
       ]);
     },
   },
   {
     path: ["apps"],
-    usage: "glow apps",
-    summary: "The Apps you can act on",
+    usage: "glow apps [--search <text>]",
+    summary: "The Apps you can act on, and what each is for; --search finds one by its id, name, repository or note",
     group: "Session",
     audience: "developer",
-    flags: [],
+    flags: ["search"],
     async run(c) {
       const b = await c.api().ok("GET", "/apps");
-      print(c, b, () => table([["APP", "ROLE", "REPOSITORY", "PLAN", "NAME"], ...(b.apps ?? []).map((a     ) => [clean(a.id), clean(a.role), `${clean(a.repo)}@${clean(a.branch)}`, clean(a.plan), clean(a.name)])]));
+      const words = (flag(c.args, "search") ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+      const apps = (b.apps ?? []).filter((a     ) => {
+        const all = [a.id, a.name, a.repo, a.note?.text].join("\n").toLowerCase();
+        return words.every((w) => all.includes(w));
+      });
+      print(c, { ...b, apps }, () =>
+        words.length && !apps.length
+          ? ["No App you can act on matches. glow apps lists them all."]
+          : table([["APP", "ROLE", "REPOSITORY", "PLAN", "NAME", "NOTE"], ...apps.map((a     ) => [clean(a.id), clean(a.role), `${clean(a.repo)}@${clean(a.branch)}`, clean(a.plan), clean(a.name), noteLine(a.note)])]),
+      );
     },
   },
   {
@@ -1772,6 +3431,808 @@ export const COMMANDS            = [
           : b.intelHandover === "other_org" ? ["The Client's Glow Intel workspace reads another Partner organization, so this token was not handed to it (a Client with Apps in two Partner organizations is not supported yet)."]
           : []),
       ]);
+    },
+  },
+  {
+    path: ["migrate", "start"],
+    usage: "glow migrate start <app> --source gadget --source-app <slug> --repo <owner/name> [--client <client>] [--shopify-app <client id>]",
+    summary: "Open a Move's record on the Platform: the Client, the Source and its app, the repository, the App pair and the surveyed Shopify app (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["source", "source-app", "repo", "client", "shopify-app"],
+    async run(c) {
+      const u = "glow migrate start <app> --source gadget --source-app <slug> --repo <owner/name> [--client <client>] [--shopify-app <client id>]";
+      const [name, ...extra] = c.args.positionals;
+      if (!name || extra.length || c.args.rest !== null) throw usage(u);
+      for (const [v, what] of [[name, "an App id"], [flag(c.args, "source-app"), "a Source app's slug"], [flag(c.args, "repo"), "a repository"], [flag(c.args, "shopify-app"), "a Shopify client ID"]]         ) notAKey(v, what);
+      if (!/^[a-z][a-z0-9-]{2,39}$/.test(name)) throw usage(`${clean(name)} is not a Move's name: the production App's id, or a name of lowercase letters, digits and dashes.`);
+      const source = flag(c.args, "source") ?? "";
+      if (source !== "gadget") throw usage("--source is where the App runs before the move: gadget.");
+      const sourceApp = flag(c.args, "source-app") ?? "";
+      if (!/^[a-z][a-z0-9-]{1,40}$/.test(sourceApp)) throw usage("--source-app is the Source's app slug, as in <slug>.gadget.app.");
+      const repo = flag(c.args, "repo") ?? "";
+      if (!/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(repo)) throw usage("--repo is the App's repository, as <owner>/<name>.");
+      const body                         = { source, sourceApp, repo };
+      if (flag(c.args, "client") !== undefined) body.client = clientFlag(c);
+      const shopifyApp = flag(c.args, "shopify-app");
+      if (shopifyApp !== undefined) {
+        if (!/^[A-Za-z0-9]{8,64}$/.test(shopifyApp)) throw usage("--shopify-app is the Shopify app's client ID, as glow migrate survey lists it.");
+        body.shopifyApp = shopifyApp;
+      }
+      const b = await c.api().ok("POST", `/moves/${name}`, body);
+      const m = b.move ?? {};
+      print(c, b, () => [
+        b.changed
+          ? m.version === 1
+            ? `Started the Move ${clean(m.name)} (version 1).`
+            : `Updated the Move ${clean(m.name)} to version ${clean(String(m.version))}: recorded ${(Array.isArray(b.filled) ? b.filled : []).map(clean).join(", ")}.`
+          : `The Move ${clean(m.name)} already records all of this: nothing changed (version ${clean(String(m.version))}).`,
+        `  Client: ${clean(m.client)}`,
+        `  Source: ${clean(m.source)}, app ${clean(m.sourceApp)}`,
+        `  Repository: ${clean(m.repo)}`,
+        `  Apps: ${m.apps?.prod ? `${clean(m.apps.prod)} (production)` : "production App not created yet"}, ${m.apps?.dev ? `${clean(m.apps.dev)} (dev)` : "Dev App not created yet"}`,
+        `  Shopify app: ${m.shopify?.clientId ? `${clean(m.shopify.clientId)} in ${clean(m.shopify.organizationId)} (survey snapshot ${clean(m.shopify.snapshot)})` : "not recorded yet"}`,
+        ...(Array.isArray(b.notes) ? b.notes.map((n         ) => clean(n)) : []),
+        `See every step and what comes next: glow migrate status ${clean(m.name)}`,
+      ]);
+    },
+  },
+  {
+    path: ["migrate", "status"],
+    usage: "glow migrate status <app> [--json]",
+    summary: "Show a Move's steps in order: done (when, by whom, where its evidence is), waiting on whom, or not started, and what comes next",
+    group: "Session",
+    audience: "developer",
+    flags: ["app"],
+    async run(c) {
+      if (c.args.positionals.length > 1 || c.args.positionals.some((p) => !APP_ARG.test(p)) || c.args.rest !== null) throw usage("glow migrate status <app> [--json]");
+      const { app } = await appOf(c, 0);
+      const b = await c.api().ok("GET", `/moves/${app}`);
+      const m = b.move ?? {};
+      const steps        = Array.isArray(b.steps) ? b.steps : [];
+      const cut = steps.find((s) => s.step === "cutover");
+      const finish = cut?.state === "done" && MOVE_NAME_ARG.test(String(m.name ?? "")) ? await c.api().ok("GET", `/moves/${m.name}/finish`).catch(() => null) : null;
+      if (finish) b.finish = finish;
+      if (b.keys?.development?.state === "unread") b.keys.development = await devKeyRead(c, b.keys.development);
+      print(c, b, () => [
+        `Move ${clean(m.name)}: ${clean(m.source)} app ${clean(m.sourceApp)} to ${m.apps?.prod ? clean(m.apps.prod) : "an App not created yet"}, for ${clean(m.client)} (${clean(m.repo)})`,
+        ...table([
+          ["STEP", "STATE", "WHEN", "BY", "EVIDENCE OR WHAT IT WAITS ON"],
+          ...steps.map((s) => [
+            clean(s.step),
+            clean(s.state) + (s.built === false ? " (no command yet)" : ""),
+            s.at ? when(s.at) : "-",
+            s.by ? clean(s.by) : "-",
+            s.waitingOn ? `${clean(s.waitingOn.who)}: ${clean(s.waitingOn.command ?? s.waitingOn.page ?? "")}` : s.evidence ? `${clean(s.evidence.where)}${s.evidence.digest ? ` (${clean(s.evidence.digest)})` : ""}` : clean(s.note ?? "-"),
+          ]),
+        ]),
+        ...(Array.isArray(b.notes) ? b.notes.map((n         ) => clean(n)) : []),
+        ...(b.keys ? ["Gadget keys:", ...[b.keys.development, b.keys.production].filter(Boolean).map((k     ) => `  ${keyStatusLine(k)}`)] : []),
+        b.next ? `Next: ${clean(b.next.line)}` : "Every step is done.",
+        ...(finish ? ["Finish:", ...finishLines(finish).map((l) => `  ${l}`)] : []),
+      ]);
+    },
+  },
+  {
+    path: ["migrate", "auto"],
+    usage: AUTO_USAGE,
+    summary: "Drive a Move: run each step through its own command until one needs a person, then name who and the one command or page (exit 6); run again to carry on (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["dir", "kit", "name", "plan", "store", "customer-data-requested", "planned", "source-plan", "subscriptions", "until", "dry-run"],
+    run: migrateAuto,
+  },
+  {
+    path: ["migrate", "run"],
+    usage: "glow migrate run <app> <types|count|export|compare|handover> [--gadget-env <env>] [--confirm-env <env>] [--i-have-repointed] [--over-limits] [--no-wait] [--json]",
+    summary: "Run a Move's Gadget step (types, count, export, compare, handover) as a job under the App's own identities, with the stored key for that run only",
+    group: "Session",
+    audience: "developer",
+    flags: ["app", "gadget-env", "confirm-env", "i-have-repointed", "over-limits", "no-wait"],
+    async run(c) {
+      const u = "glow migrate run <app> <types|count|export|compare|handover> [--gadget-env <env>] [--confirm-env <env>] [--i-have-repointed] [--over-limits] [--no-wait]";
+      if (c.args.rest !== null) throw usage(u);
+      const kind = c.args.positionals.at(-1);
+      if (!kind || !(MIGRATE_RUN_KINDS                     ).includes(kind)) throw usage(`Name the step: ${MIGRATE_RUN_KINDS.join(", ")}. ${u}`);
+      const { app } = await appOf(c, 1);
+      const body                          = { kind };
+      for (const [f, k] of [["gadget-env", "gadgetEnv"], ["confirm-env", "confirmEnv"]]         ) {
+        const v = flag(c.args, f);
+        if (v === undefined) continue;
+        notAKey(v, "a Gadget environment's slug");
+        if (!/^[a-z][a-z0-9-]{0,40}$/.test(v)) throw usage(`--${f} is a Gadget environment's slug, such as development or production.`);
+        body[k] = v;
+      }
+      if (has(c.args, "i-have-repointed")) body.repointed = true;
+      if (has(c.args, "over-limits")) body.overLimits = true;
+      const r = await c.api().call("POST", `/apps/${app}/migrate/runs`, body);
+      if (r.status === 409 && r.body?.stopped) return stopped(c, r.body);
+      if (r.status < 200 || r.status >= 300) throw refusal(r);
+      let run = r.body?.run ?? {};
+      if (!c.json) c.io.err(`Started ${clean(run.kind)} on ${clean(run.gadgetApp)} (${clean(run.gadgetEnv)}) as ${clean(run.id)}: follow it with glow migrate runs ${app} ${clean(run.id)}`);
+      if (has(c.args, "no-wait")) {
+        print(c, { run }, () => migrateRunLines(run));
+        return 0;
+      }
+      const until = c.now() + 3 * 3_600_000 + 40 * 60_000;
+      let last = "";
+      while (run.state === "running") {
+        if (c.now() > until) throw new CliError(`${clean(run.id)} is still running; follow it with glow migrate runs ${app} ${clean(run.id)}.`);
+        await sleepFor(c.sleep, MIGRATE_RUN_POLL_MS);
+        run = (await c.api().ok("GET", `/apps/${app}/migrate/runs/${encodeURIComponent(run.id)}`)).run ?? {};
+        if (!c.json && run.line && run.line !== last) c.io.err(clean(run.line));
+        last = run.line ?? last;
+      }
+      print(c, { run }, () => migrateRunLines(run));
+      return MIGRATE_RUN_EXIT[run.state] ?? 1;
+    },
+  },
+  {
+    path: ["migrate", "runs"],
+    usage: "glow migrate runs <app> [<run>] [--report] [--json]",
+    summary: "List a Move's runs on an App, or show one run: its end, what it means, what comes next and where its report is",
+    group: "Session",
+    audience: "developer",
+    flags: ["app", "report"],
+    async run(c) {
+      const u = "glow migrate runs <app> [<run>] [--report] [--json]";
+      if (c.args.rest !== null) throw usage(u);
+      const last = c.args.positionals.at(-1);
+      const id = last !== undefined && (c.args.positionals.length === 2 || last.startsWith("mr-")) ? last : undefined;
+      if (c.args.positionals.length > 2 || (id !== undefined && !MIGRATE_RUN_ID.test(id))) throw usage(`A run is named like mr-0123456789ab (glow migrate runs <app> lists them). ${u}`);
+      if (has(c.args, "report") && id === undefined) throw usage("--report reads one run's report: name the run.");
+      const { app } = await appOf(c, id === undefined ? 0 : 1);
+      if (id === undefined) {
+        const b = await c.api().ok("GET", `/apps/${app}/migrate/runs`);
+        const runs        = Array.isArray(b.runs) ? b.runs : [];
+        print(c, b, () =>
+          runs.length
+            ? table([["RUN", "STEP", "GADGET", "STATE", "STARTED", "BY"], ...runs.map((x) => [clean(x.id), clean(x.kind), `${clean(x.gadgetApp)} (${clean(x.gadgetEnv)})`, clean(x.state), when(x.startedAt), clean(x.startedBy)])])
+            : [`No glow migrate run on ${app} yet. Start with: glow migrate run ${app} count`],
+        );
+        return;
+      }
+      const b = await c.api().ok("GET", `/apps/${app}/migrate/runs/${id}`, undefined, has(c.args, "report") ? { report: "1" } : undefined);
+      print(c, b, () => [...migrateRunLines(b.run ?? {}), ...(has(c.args, "report") ? ["Report:", ...JSON.stringify(b.report ?? null, null, 2).split("\n").map((l) => `  ${clean(l)}`)] : [])]);
+      return b.run?.state === "running" ? 0 : (MIGRATE_RUN_EXIT[b.run?.state] ?? 1);
+    },
+  },
+  {
+    path: ["migrate", "rehearse"],
+    usage: "glow migrate rehearse <move> [--dir <checkout>] [--types <file>] [--cases <file>] [--permissions <file>] [--store <dev store>] [--customer-data-requested] [--json]",
+    summary: "Rehearse a Move on its Dev App: types, count, export twice, compare and a dev store's token handover, through glow migrate run; recorded on the Move",
+    group: "Session",
+    audience: "developer",
+    flags: ["app", "dir", "types", "cases", "permissions", "store", "customer-data-requested"],
+    async run(c) {
+      const u = "glow migrate rehearse <move> [--dir <checkout>] [--types <file>] [--cases <file>] [--permissions <file>] [--store <dev store>] [--customer-data-requested] [--json]";
+      if (c.args.rest !== null || c.args.positionals.length > 1) throw usage(u);
+      const { app } = await appOf(c, 0);
+      const dir = flag(c.args, "dir") ?? process.cwd();
+      const store = flag(c.args, "store");
+      if (store !== undefined && !/^[a-z0-9][a-z0-9-]{0,60}[.]myshopify[.]com$/.test(store)) throw usage("--store is the dev store's domain, such as your-store.myshopify.com.");
+      const cases = flag(c.args, "cases") ?? REHEARSE_CASES;
+      const permissions = flag(c.args, "permissions") ?? REHEARSE_PERMISSIONS;
+      for (const [f, v] of [["cases", cases], ["permissions", permissions]]         )
+        if (isAbsolute(v) || v.split(/[\\/]/).includes("..")) throw usage(`--${f} is a path in the App's checkout, such as ${f === "cases" ? REHEARSE_CASES : REHEARSE_PERMISSIONS}: the compare reads it from the released App.`);
+      const info = await c.api().ok("GET", `/moves/${app}/rehearsal`);
+      const move = String(info.move);
+      const dev = info.apps?.dev;
+      const prodApp = typeof info.apps?.prod === "string" ? info.apps.prod : move;
+      if (typeof dev !== "string" || !APP_ARG.test(dev)) throw new CliError(`${clean(move)} has no Dev App yet: the rehearsal runs on it. A Platform operator makes the pair with glow migrate provision ${clean(move)}.`);
+      const shopify = info.dev?.shopify ?? null;
+      const handover = info.handover?.rehearse === false ? { rehearse: false, line: typeof info.handover.line === "string" ? info.handover.line : "The Dev App does not share the Source's development Shopify app: handover not rehearsed." } : { rehearse: true, line: null };
+      const out      = { move, dev, gadgetApp: info.gadgetApp ?? null, handover: handover.rehearse ? "rehearsed" : "not rehearsed", steps: [], extensions: [], customerData: [], result: null };
+      const lines = ()           => {
+        const l = [`Rehearsal of ${clean(move)} on its Dev App ${clean(dev)} (Gadget ${clean(out.gadgetApp)}, development):`];
+        for (const s of out.steps) l.push(`  ${clean(s.step).padEnd(9)} ${clean(s.run ?? "-")} ${clean(s.state ?? "")}${s.resumed ? " (from an earlier run)" : ""}${s.line ? `: ${clean(s.line)}` : ""}`);
+        if (out.extensions.length) {
+          l.push("Extensions:");
+          for (const e of out.extensions) l.push(`  ${clean(e.name)} (${clean(e.type)}): ${e.released ? "released by the Platform with the Dev App" : `not released by the Platform: ${clean(e.why)}`}`);
+        }
+        if (out.held) l.push("  The Dev App's Shopify config is held: no release deploys its extensions or config until it is lifted.");
+        const r = out.result;
+        if (r?.state === "passed")
+          l.push(
+            handover.rehearse
+              ? "Passed: the second export wrote nothing, the compare found no unexplained difference and the handover verified."
+              : "Passed: the second export wrote nothing and the compare found no unexplained difference. Handover not rehearsed: the Dev App has a Shopify app of its own, so the cutover's handover will be its first.",
+          );
+        if (r?.state === "failed") l.push(`Failed: ${clean(r.why)}`, ...(r.detail ?? []).map((d        ) => `  ${clean(d)}`), ...(r.next ? [`Next: ${clean(r.next)}`] : []));
+        if (r?.state === "stopped") l.push(`Stopped: ${clean(r.why)}`, `Waiting on: ${clean(r.who)}`, ...(r.command ? [`  ${clean(r.command)}`] : []), ...(r.page ? [`  ${clean(r.page)}`] : []), "Run this again once it is done: the rehearsal carries on from the runs already complete.");
+        if (out.restore) l.push(`Restore: ${clean(out.restore)}`);
+        if (out.recorded) l.push(`Recorded on ${clean(move)}: rehearse ${clean(out.recorded.state)}.`);
+        return l;
+      };
+      const stop = (who        , why        , command               , page               ) => {
+        out.result = { state: "stopped", who, why, command, page };
+        print(c, out, lines);
+        return 6;
+      };
+      const seen = await devNamesOf(c, info);
+      if (seen) {
+        try {
+          await c.api().ok("POST", `/moves/${move}/settings/observed`, { app: dev, names: seen.names });
+        } catch (error) {
+          if (!(error instanceof CliError)) throw error;
+          c.io.err(`glow: the Dev App's names were read but not recorded (${error.message}).`);
+        }
+      }
+      const check = await c.api().ok("GET", `/moves/${move}/settings/check`, undefined, { for: "rehearse" });
+      if (check.ready !== true) {
+        const missing = Array.isArray(check.missing) && check.missing.length ? ` Missing: ${check.missing.join(", ")}.` : "";
+        return stop("the App's owner, at a hidden prompt (or whoever holds the values, on a page a Platform operator sends with glow migrate settings invite)", `${check.line}${missing}`, `glow migrate settings enter ${prodApp}`, null);
+      }
+      const at = (f        ) => (isAbsolute(f) ? f : join(dir, f));
+      const names = kitNames(info.kit);
+      const bin = typeof info.kit?.bin === "string" && /^[a-z0-9-]{1,60}$/.test(info.kit.bin) ? info.kit.bin : null;
+      if (!names.length || !bin) throw new CliError("The Platform did not name the Kit this rehearsal checks for; nothing was run.");
+      const found = names.map((n) => ({ pkg: n, kit: kitIn(dir, n) })).find((k) => k.kit.version) ?? { pkg: names[0], kit: kitIn(dir, names[0]) };
+      const { pkg, kit } = found;
+      out.kit = { package: kit.version ? pkg : null, version: kit.version, lookedFor: names };
+      if (kit.version && names.length > 1) c.io.err(`glow: the App's Kit is ${pkg} ${kit.version}.`);
+      const refused           = [];
+      if (!kit.version) refused.push(`No Kit in ${names.map((n) => join(dir, "node_modules", n)).join(" or ")}: run this from the App's checkout after npm ci, or give --dir.`);
+      else if (!kit.casesFlag) refused.push(`This App's Kit (${kit.version}) is too old for the compare's cases (--cases): update ${pkg}${info.kit?.pinned ? ` (the Platform pins ${clean(info.kit.pinned)})` : ""}, release the Dev App, and run this again.`);
+      if (!existsSync(at(cases)))
+        refused.push(
+          kit.generator
+            ? `No cases file at ${cases}. Generate one with: npx ${bin} compare cases <the App's admin pages folder, such as web> --out ${cases}. Read it, commit it, release the Dev App, and run this again.`
+            : `No cases file at ${cases}, and this App's Kit (${kit.version ?? "none"}) has no generator for one: its compare cases command comes in a later Kit. Update the Kit and run npx ${bin} compare cases <the App's admin pages folder> --out ${cases}, or write the file by hand as the Kit's README says under "The cases file". Commit it, release the Dev App, and run this again.`,
+        );
+      if (!existsSync(at(REHEARSE_MANIFEST))) refused.push(`No manifest at ${REHEARSE_MANIFEST}: the count, the exports and the compare all read it from the released App. The Kit's port writes it (npx ${bin} port .); commit it, release the Dev App, and run this again.`);
+      if (!existsSync(at(permissions))) refused.push(`No permissions file at ${permissions}: the compare checks each case as the role Gadget's permissions give it. Port them there (or name the file with --permissions), commit it and release the Dev App.`);
+      const typesFile = flag(c.args, "types") ?? REHEARSE_TYPES.find((f) => existsSync(join(dir, f)));
+      let snapshot      = null;
+      let typesDigest                = null;
+      if (!typesFile) refused.push(`No type snapshot in the checkout (looked for ${REHEARSE_TYPES.join(", ")}). Make one with npx ${bin} introspect-types api/models --app ${clean(out.gadgetApp)} --out types.json, commit it, or name yours with --types.`);
+      else {
+        const bytes = readText(at(typesFile));
+        try {
+          snapshot = bytes === null ? null : JSON.parse(bytes);
+        } catch {}
+        if (!snapshot?.models || typeof snapshot.models !== "object") refused.push(`${typesFile} is not a type snapshot (the JSON the Kit's introspect-types writes).`);
+        else typesDigest = `sha256:${createHash("sha256").update(bytes ).digest("hex")}`;
+      }
+      if (!refused.length) {
+        let devAt                      = null;
+        try {
+          devAt = await settingsApi(c, info, "dev", dev);
+        } catch (error) {
+          if (!(error instanceof CliError)) throw error;
+        }
+        const read = [cases, permissions, REHEARSE_MANIFEST];
+        const branch = typeof info.dev?.branch === "string" ? info.dev.branch : null;
+        const lacks = devAt ? await releaseLacks(c, devAt.api, dev, branch, dir, read) : null;
+        if (lacks) refused.push(lacks);
+      }
+      if (refused.length) {
+        out.result = { state: "refused", why: refused };
+        print(c, out, () => ["Refused before anything ran:", ...refused.map((r) => `  ${clean(r)}`)]);
+        return 3;
+      }
+      out.types = { file: typesFile, digest: typesDigest };
+      out.extensions = extensionsOf(dir, shopify?.deployIn ?? null);
+      out.held = shopify?.configDeploy === "held" && out.extensions.length > 0;
+      out.customerData = customerDataTopics(dir);
+      if (!c.json) for (const e of out.extensions) if (!e.released) c.io.err(`glow: extension ${clean(e.name)} (${clean(e.type)}) is not released by the Platform: ${clean(e.why)}`);
+      const org = typeof shopify?.organizationId === "string" && /^[0-9]{1,20}$/.test(shopify.organizationId) ? shopify.organizationId : null;
+      if (out.customerData.length && !has(c.args, "customer-data-requested"))
+        return stop(
+          "the owner of the Dev App's Shopify app, in the Partner Dashboard",
+          `The App subscribes to ${out.customerData.join(", ")}, which Shopify sends only to an app with protected customer data access. Request it for the Dev App's Shopify app (API access, then Protected customer data access: pick the data and say why), then run this again with --customer-data-requested.`,
+          `glow migrate rehearse ${move} --customer-data-requested`,
+          org ? `https://partners.shopify.com/${org}/apps` : "the Partner Dashboard: Apps, the Dev App's Shopify app, API access",
+        );
+      const clientId = typeof shopify?.clientId === "string" && /^[A-Za-z0-9]{1,64}$/.test(shopify.clientId) ? shopify.clientId : null;
+      const installPage =
+        store && clientId
+          ? `https://${store}/admin/oauth/install?client_id=${clientId}`
+          : `${org ? `https://partners.shopify.com/${org}/apps` : "the Partner Dashboard"}: the Shopify app, Test your app, then pick a development store${clientId ? "" : " (or give --store for a direct link)"}`;
+      const install = () =>
+        stop(
+          "whoever owns the development store",
+          "Gadget's development environment has no installed Shop, so there is no token to hand over. Install the App on a development store through the Shopify app Gadget's development environment uses, then run this again.",
+          null,
+          installPage,
+        );
+      const { api, base: devBase } = await settingsApi(c, info, "dev", dev);
+      const reportOf = async (id        ) => (await api.ok("GET", `/apps/${dev}/migrate/runs/${encodeURIComponent(id)}`, undefined, { report: "1" })).report ?? null;
+      const start = async (kind        , extra                          = {})                                   => {
+        const busyUntil = c.now() + REHEARSE_BUSY_MS;
+        let r = await api.call("POST", `/apps/${dev}/migrate/runs`, { kind, ...extra });
+        while (r.status === 409 && r.body?.error === "run_busy") {
+          if (c.now() > busyUntil)
+            return { run: null, stop: { waitingOn: { who: "the ops lane (no one, unless it stays like this)" }, message: `${clean(r.body?.message ?? "The ops lane is still taking back the previous run's grant.")} Run this again in a few minutes.` } };
+          if (!c.json) c.io.err(`${kind}: waiting for the ops lane to take back the previous run's grant`);
+          await sleepFor(c.sleep, REHEARSE_BUSY_POLL_MS);
+          r = await api.call("POST", `/apps/${dev}/migrate/runs`, { kind, ...extra });
+        }
+        if (r.status === 409 && r.body?.stopped) return { run: null, stop: r.body };
+        if (r.status < 200 || r.status >= 300) throw refusal(r);
+        let run = r.body?.run ?? {};
+        if (!c.json) c.io.err(`${kind}: started ${clean(run.id)}`);
+        const until = c.now() + 3 * 3_600_000 + 40 * 60_000;
+        let last = "";
+        while (!RUN_ENDS.has(run.state)) {
+          if (c.now() > until) throw new CliError(`${clean(run.id)} is still ${clean(run.state)}: follow it with glow migrate runs ${dev} ${clean(run.id)}, then run this again.`);
+          await sleepFor(c.sleep, MIGRATE_RUN_POLL_MS);
+          run = (await api.ok("GET", `/apps/${dev}/migrate/runs/${encodeURIComponent(run.id)}`)).run ?? {};
+          if (!c.json && run.line && run.line !== last) c.io.err(`${kind}: ${clean(run.line)}`);
+          last = run.line ?? last;
+        }
+        return { run, stop: null };
+      };
+      const step = (name        , run     , resumed         , line         ) => out.steps.push({ step: name, run: run?.id ?? null, state: run?.state ?? null, resumed, line: line ?? run?.line ?? null });
+      const record = async (state                   , note        ) => {
+        const runs = [...new Set(out.steps.map((s     ) => s.run).filter((r         ) => typeof r === "string" && MIGRATE_RUN_ID.test(r)))].slice(-12);
+        if (!runs.length) return null;
+        const digest = `sha256:${createHash("sha256").update(JSON.stringify(out.steps)).digest("hex")}`;
+        try {
+          const r = await c.api().ok("POST", `/moves/${move}/rehearsal`, { state, runs, digest, types: typesDigest, note, handover: handover.rehearse ? "rehearsed" : "not-rehearsed" });
+          out.recorded = { state: r.result?.state ?? state, at: r.result?.at ?? null };
+          return null;
+        } catch (error) {
+          if (!(error instanceof CliError)) throw error;
+          c.io.err(`glow: the result was not recorded on ${clean(move)} (${error.message}). Run this again, signed in, to record it.`);
+          return error.message;
+        }
+      };
+      const fail = async (why        , detail           = [], next                = null) => {
+        out.result = { state: "failed", why, detail, next };
+        await record("failed", why.slice(0, 200));
+        print(c, out, lines);
+        return 1;
+      };
+      const restore = () => {
+        out.restore = `the handover took the dev store's token from Gadget's development environment. To give it back, open the Gadget development app in the dev store's admin once Gadget's access token has expired (within the hour) and wait 10 to 15 seconds: Gadget exchanges a fresh set. Until then Gadget's development environment cannot call Shopify for that store.`;
+      };
+      const ended = async (kind        , run     ) => {
+        step(kind, run, false);
+        if (run.state === "unknown") return stop("whoever can open the Gadget App's editor", clean(run.line ?? "Gadget's development environment is paused."), null, run.next ?? null);
+        if (run.state === "stopped") {
+          const why = clean(run.note ?? run.line ?? `${kind} stopped.`);
+          const page = why.match(/https:\/\/[^\s)]+/)?.[0] ?? null;
+          return stop(/\bowner\b/.test(why) ? "the owner" : "whoever the stop names", why, run.next ?? null, page);
+        }
+        if (run.state === "incomplete-rerun") {
+          restore();
+          return stop("whoever owns the development store", "Shopify retired the handed-over token for a Shop (a token exchange): open the App in the dev store's admin, then run this again.", null, store ? `https://${store}/admin/apps` : "the dev store's admin: Apps, then the App");
+        }
+        if (kind === "handover") restore();
+        return fail(`${kind} ended ${run.state}${run.line ? `: ${run.line}` : ""}`, Array.isArray(run.decide) ? run.decide.map(String) : [], run.next ?? `glow migrate runs ${dev} ${run.id} --report`);
+      };
+      const begun = async (kind        , extra                          = {}) => {
+        const r = await start(kind, extra);
+        if (r.stop) return { run: null, code: stop(clean(r.stop.waitingOn?.who ?? "someone"), clean(r.stop.message ?? "The Platform stopped before the run."), keyOnApi(r.stop.waitingOn?.command ?? null, devBase), r.stop.waitingOn?.page ?? null) };
+        if (r.run.state !== "complete") return { run: null, code: await ended(kind, r.run) };
+        return { run: r.run, code: null };
+      };
+      const listed        = (await api.ok("GET", `/apps/${dev}/migrate/runs`)).runs ?? [];
+      const asc = [...listed].reverse().filter((r) => c.now() - Date.parse(r.startedAt) < REHEARSE_FRESH_MS);
+      const done                      = {};
+      const ti = asc.map((r) => r.kind === "types" && r.state === "complete").lastIndexOf(true);
+      if (ti >= 0) {
+        done.types = asc[ti];
+        for (const r of asc.slice(ti + 1)) {
+          if (r.state !== "complete") continue;
+          if (r.kind === "count" && !done.export) done.count = r;
+          else if (r.kind === "export" && done.count && !done.again) {
+            if (!done.export) done.export = r;
+            else if (exportChanges(await reportOf(r.id)) === 0) done.again = r;
+            else done.export = r;
+          } else if (r.kind === "compare" && done.again && !done.compare) done.compare = r;
+          else if (r.kind === "handover" && handover.rehearse && done.compare && !done.handover && Number(r.summary?.counts?.verified) > 0) done.handover = r;
+        }
+      }
+      if (done.compare) {
+        const since = Date.parse(done.compare.startedAt);
+        const changed = [cases, permissions].filter((f) => {
+          try {
+            return !(statSync(at(f)).mtimeMs <= since);
+          } catch {
+            return true;
+          }
+        });
+        if (changed.length) {
+          if (!c.json) c.io.err(`compare: ${changed.join(" and ")} changed since ${clean(done.compare.id)} ran, so the compare runs again`);
+          delete done.compare;
+          delete done.handover;
+        }
+      }
+      const forget = () => Object.keys(done).forEach((k) => delete done[k]);
+      let drift           = [];
+      if (done.types) {
+        drift = typesDrift(snapshot, await reportOf(done.types.id));
+        if (drift.length) forget();
+        else step("types", done.types, true);
+      }
+      if (!done.types) {
+        const r = await begun("types");
+        if (!r.run) return r.code ;
+        drift = typesDrift(snapshot, await reportOf(r.run.id));
+        step("types", r.run, false, drift.length ? `${drift.length} difference(s) from ${typesFile}` : `matches ${typesFile}`);
+        done.types = r.run;
+      }
+      if (drift.length)
+        return fail(`${typesFile} does not match Gadget's development environment (${drift.length} difference(s)), so the export would not match the schema.`, drift.slice(0, 50), `npx ${bin} introspect-types api/models --app ${clean(out.gadgetApp)} --out ${typesFile}, port the changes to the App's schema, release the Dev App, and run this again.`);
+      const shopsOf = (r     ) => r?.summary?.count?.perModel?.shopifyShop;
+      if (done.count && shopsOf(done.count) === 0) {
+        const types = done.types;
+        forget();
+        done.types = types;
+      }
+      if (done.count) step("count", done.count, true);
+      else {
+        const r = await begun("count");
+        if (!r.run) return r.code ;
+        step("count", r.run, false);
+        done.count = r.run;
+      }
+      if (shopsOf(done.count) === 0 && handover.rehearse) return install();
+      let exports = 0;
+      if (done.export) step("export", done.export, true);
+      else {
+        const r = await begun("export");
+        if (!r.run) return r.code ;
+        exports++;
+        step("export", r.run, false);
+        done.export = r.run;
+      }
+      if (done.again) step("again", done.again, true, "nothing written");
+      while (!done.again) {
+        if (exports >= REHEARSE_EXPORTS)
+          return fail(`The export still wrote rows after ${exports} runs: something changes Gadget's development data while the rehearsal runs, or the export does not settle.`, [], `glow migrate runs ${dev} ${out.steps.at(-1)?.run} --report shows what each model wrote.`);
+        const r = await begun("export");
+        if (!r.run) return r.code ;
+        exports++;
+        const n = exportChanges(await reportOf(r.run.id));
+        if (n === null) return fail(`The export's report cannot be read, so the rehearsal cannot tell whether it wrote anything.`, [], `glow migrate runs ${dev} ${r.run.id} --report`);
+        if (n === 0) {
+          step("again", r.run, false, "nothing written");
+          done.again = r.run;
+        } else {
+          step("export", r.run, false, `${n} row(s) written: exporting again`);
+          done.export = r.run;
+        }
+      }
+      if (done.compare) step("compare", done.compare, true);
+      else {
+        const r = await begun("compare", { cases, permissions });
+        if (!r.run) return r.code ;
+        step("compare", r.run, false);
+      }
+      if (!handover.rehearse) out.steps.push({ step: "handover", run: null, state: "not rehearsed", resumed: false, line: handover.line });
+      else if (done.handover) {
+        step("handover", done.handover, true);
+        restore();
+      } else {
+        const r = await begun("handover");
+        if (!r.run) return r.code ;
+        if (r.run.summary?.shops == null && r.run.summary?.counts == null) {
+          step("handover", r.run, false, "no installed Shop");
+          return install();
+        }
+        restore();
+        const verified = Number(r.run.summary?.counts?.verified) || 0;
+        step("handover", r.run, false, `${verified} Shop(s) verified`);
+        if (!verified) return fail("The handover verified no Shop.", [], `glow migrate runs ${dev} ${r.run.id} --report`);
+      }
+      out.result = { state: "passed" };
+      const unrecorded = await record("done", `passed: types, count, export ${exports || 1}x then nothing written, compare, ${handover.rehearse ? "handover verified" : "handover not rehearsed"}; ${out.extensions.filter((e     ) => !e.released).length} extension(s) not released by the Platform`);
+      if (unrecorded !== null) {
+        out.result = { state: "failed", why: `Every step passed, but the result was not recorded on ${move}, so cutover's check does not see it.`, detail: [unrecorded], next: `glow migrate rehearse ${move} (signed in; the runs carry on)` };
+        print(c, out, lines);
+        return 1;
+      }
+      print(c, out, lines);
+      return 0;
+    },
+  },
+  {
+    path: ["migrate", "cutover"],
+    usage: CUTOVER_USAGE,
+    summary: "The cutover sitting: checks and the plan (exit 6), the owner's go typed at a terminal, then each step recorded on the Move, resumable (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["dir", "types", "planned", "source-plan", "subscriptions", "api-version", "plan-only"],
+    async run(c) {
+      if (c.args.rest !== null || c.args.positionals.length !== 1) throw usage(CUTOVER_USAGE);
+      const move = c.args.positionals[0];
+      if (!/^[a-z][a-z0-9-]{2,39}$/.test(move)) throw usage(`${clean(move)} is not a Move's name. ${CUTOVER_USAGE}`);
+      const sub = flag(c.args, "subscriptions");
+      if (sub !== undefined && !CUTOVER_SCRIPT.test(sub)) throw usage("--subscriptions is a script's path in the App's checkout, such as scripts/ensureShopSubscriptions.ts.");
+      const apiVersion = flag(c.args, "api-version");
+      if (apiVersion !== undefined && !/^\d{4}-\d{2}$/.test(apiVersion)) throw usage("--api-version is the App's Shopify webhook API version, such as 2026-10.");
+      const plannedFile = flag(c.args, "planned");
+      const planned = plannedFile === undefined ? null : plannedConfig(plannedFile);
+      const api = c.api();
+      let st = await api.ok("GET", `/moves/${move}/cutover`);
+      if (!st.go) {
+        const code = await cutoverPlan(c, move, st, { sub, planned, plannedFile });
+        if (code !== null) return code;
+        st = await api.ok("GET", `/moves/${move}/cutover`);
+      } else if (has(c.args, "plan-only")) {
+        print(c, st, () => cutoverLines(st));
+        return st.done ? 0 : 6;
+      } else if (st.owner === false && !st.done) {
+        print(c, st, () => cutoverLines(st));
+        if (!c.json) c.io.err(`The sitting after the go is the Platform owner's alone: they run glow migrate cutover ${move} again in a terminal, signed in as themselves, to carry on. Nothing was changed.`);
+        return 6;
+      }
+      return cutoverSitting(c, move, st, { sub: sub ?? CUTOVER_SUBSCRIPTIONS, planned, apiVersion: apiVersion ?? webhookApiVersion(planned) });
+    },
+  },
+  {
+    path: ["migrate", "redeliver"],
+    usage: "glow migrate redeliver <app> <export run> --api-version <YYYY-MM> [--topic <Pub/Sub topic>] [--yes]",
+    summary: "Re-deliver the redaction requests an export listed as unapplied, all together on one operator's yes",
+    group: "Session",
+    audience: "operator",
+    flags: ["app", "api-version", "topic", "yes"],
+    async run(c) {
+      const u = "glow migrate redeliver <app> <export run> --api-version <YYYY-MM> [--topic <Pub/Sub topic>] [--yes]";
+      if (c.args.rest !== null) throw usage(u);
+      const from = c.args.positionals.at(-1);
+      if (!from || !MIGRATE_RUN_ID.test(from)) throw usage(`Name the export run whose redaction requests to re-deliver. ${u}`);
+      const apiVersion = flag(c.args, "api-version") ?? "";
+      if (!/^\d{4}-\d{2}$/.test(apiVersion)) throw usage("--api-version is the App's Shopify webhook API version, such as 2026-10.");
+      const topic = flag(c.args, "topic");
+      if (topic !== undefined && !/^[a-zA-Z][a-zA-Z0-9._~%+-]{2,254}$/.test(topic)) throw usage("--topic is the Pub/Sub topic's id that the App reads webhooks from.");
+      const { app } = await appOf(c, 1);
+      const run = (await c.api().ok("GET", `/apps/${app}/migrate/runs/${from}`, undefined, { report: "1" }));
+      const batch        = Array.isArray(run.report?.redactions) ? run.report.redactions : [];
+      if (!has(c.args, "yes")) {
+        print(c, { from, batch: batch.length, yes: false }, () => [
+          `${from} lists ${batch.length} redaction request(s) waiting. One yes re-delivers them all:`,
+          `  glow migrate redeliver ${app} ${from} --api-version ${apiVersion}${topic ? ` --topic ${clean(topic)}` : ""} --yes`,
+        ]);
+        return 6;
+      }
+      const body                         = { from, apiVersion };
+      if (topic) body.topic = topic;
+      const r = await c.api().call("POST", `/apps/${app}/migrate/redeliver`, body);
+      if (r.status === 409 && r.body?.stopped) return stopped(c, r.body);
+      if (r.status < 200 || r.status >= 300) throw refusal(r);
+      const b = r.body ?? {};
+      print(c, b, () => [`Re-delivering ${Array.isArray(b.batch) ? b.batch.length : 0} redaction request(s) as ${clean(b.run?.id)}.`, `Follow it: glow migrate runs ${app} ${clean(b.run?.id)}`]);
+      return 0;
+    },
+  },
+  {
+    path: ["migrate", "record"],
+    usage: "glow migrate record <move> <step> <done|waiting|failed|incomplete> [--where <where the evidence is>] [--digest sha256:<hex>] [--note <text>]",
+    summary: "Record a step's result on a Move: its state and where its evidence is kept (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["where", "digest", "note"],
+    async run(c) {
+      const u = "glow migrate record <move> <step> <done|waiting|failed|incomplete> [--where <where>] [--digest sha256:<hex>] [--note <text>]";
+      const [move, step, state, ...extra] = c.args.positionals;
+      if (!move || !step || !state || extra.length || c.args.rest !== null) throw usage(u);
+      if (!/^[a-z][a-z0-9-]{2,39}$/.test(move)) throw usage(`${clean(move)} is not a Move's name.`);
+      if (!/^[a-z]{2,20}$/.test(step)) throw usage("Name the step as glow migrate status lists it, such as rehearse.");
+      if (!["done", "waiting", "failed", "incomplete"].includes(state)) throw usage(`The state is done, waiting, failed or incomplete. ${u}`);
+      const where = flag(c.args, "where");
+      const digest = flag(c.args, "digest");
+      const note = flag(c.args, "note");
+      for (const v of [where, note]) notAKey(v, "where a step's evidence is");
+      if (digest !== undefined && !/^sha256:[0-9a-f]{64}$/.test(digest)) throw usage("--digest is sha256: and 64 hex characters.");
+      if (digest !== undefined && where === undefined) throw usage("--digest goes with --where: say where the evidence it is the digest of is kept.");
+      const body                          = { step, state };
+      if (where !== undefined) body.evidence = digest ? { where, digest } : { where };
+      if (note !== undefined) body.note = note;
+      const b = await c.api().ok("POST", `/moves/${move}/steps`, body);
+      print(c, b, () => [`Recorded ${clean(b.result?.step)} as ${clean(b.result?.state)} on the Move ${clean(b.move)}.`, `See every step: glow migrate status ${clean(b.move)}`]);
+    },
+  },
+  {
+    path: ["migrate", "finish"],
+    usage: FINISH_USAGE,
+    summary: "Show a Move's finish after the cutover: each item done, waiting on whom, or kept on purpose; arrivals by the old address each week; the Shops still to hand over",
+    group: "Session",
+    audience: "developer",
+    flags: [],
+    async run(c) {
+      if (c.args.positionals.length !== 1 || c.args.rest !== null || !MOVE_NAME_ARG.test(c.args.positionals[0])) throw usage(FINISH_USAGE);
+      const st = await c.api().ok("GET", `/moves/${c.args.positionals[0]}/finish`);
+      print(c, st, () => finishLines(st));
+      return st.finished === true ? 0 : 6;
+    },
+  },
+  {
+    path: ["migrate", "finish", "forward"],
+    usage: FORWARD_USAGE,
+    summary: "Write the forward for the Source's old address into a Gadget checkout (off until its setting is on), or record its pull request (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["dir", "to", "keep", "pr"],
+    async run(c) {
+      if (c.args.positionals.length !== 1 || c.args.rest !== null || !MOVE_NAME_ARG.test(c.args.positionals[0])) throw usage(FORWARD_USAGE);
+      const move = c.args.positionals[0];
+      const pr = flag(c.args, "pr");
+      const dir = flag(c.args, "dir");
+      const to = flag(c.args, "to");
+      if (pr !== undefined) {
+        if (dir !== undefined || to !== undefined || c.args.flags.has("keep")) throw usage(`--pr goes alone. ${FORWARD_USAGE}`);
+        if (!/^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9_.:/#?=&%+-]{1,190}$/.test(pr)) throw usage("--pr is the forward's pull request, as an https URL.");
+        const st = await c.api().ok("POST", `/moves/${move}/finish/marks`, { item: "forward", mark: "prepared", ref: pr });
+        print(c, st, () => [`Recorded the forward as prepared: ${clean(pr)}.`, ...finishLines(st).slice(0, 1), `See the checklist: glow migrate finish ${move}`]);
+        return 0;
+      }
+      if (dir === undefined || to === undefined) throw usage(FORWARD_USAGE);
+      let origin        ;
+      try {
+        const u = new URL(to);
+        if (u.protocol !== "https:" || u.username || u.password || (u.pathname !== "/" && u.pathname !== "") || u.search || u.hash) throw new Error();
+        origin = u.origin;
+      } catch {
+        throw usage("--to is the App's own address on the Platform, as https://<host> with no path.");
+      }
+      if (/\.gadget\.app$/i.test(new URL(origin).hostname)) throw usage("--to is where the App runs now, on the Platform, not the Source's own address.");
+      const keep = c.args.flags.get("keep") ?? [];
+      for (const k of keep) if (!KEEP_PATH.test(k)) throw usage("--keep is a path the Source still answers, such as /health.");
+      const pkg = readText(join(dir, "package.json"));
+      if (pkg === null) throw usage(`${clean(dir)} has no package.json: give a checkout of the App's Gadget branch.`);
+      if (!/"gadget-server"\s*:/.test(pkg)) throw usage(`${clean(dir)} is not a Gadget app (its package.json does not depend on gadget-server).`);
+      const lines           = [];
+      const fwdPath = join(dir, FORWARD_FILE);
+      const fwd = forwardSource(origin, [...new Set(keep.map((k) => k.replace(/\/+$/, "") || "/"))]);
+      const had = readText(fwdPath);
+      if (had !== null && had !== fwd && !had.includes('WRITTEN_BY = "glow migrate finish forward"')) throw usage(`${clean(FORWARD_FILE)} is already there and was not written by this command: nothing was changed.`);
+      mkdirSync(dirname(fwdPath), { recursive: true });
+      writeFileSync(fwdPath, fwd);
+      lines.push(`Wrote ${FORWARD_FILE}: forwards to ${origin}, off until FORWARD_TO_PLATFORM is "on" in Gadget's environment settings.`);
+      const scopePath = join(dir, SCOPE_FILE);
+      const scope = readText(scopePath);
+      let code = 0;
+      if (scope === null) {
+        mkdirSync(dirname(scopePath), { recursive: true });
+        writeFileSync(scopePath, scopeSource());
+        lines.push(`Wrote ${SCOPE_FILE}: its onRequest hook forwards every route under api/routes.`);
+      } else if (scope.includes("forwardToPlatform(")) {
+        lines.push(`${SCOPE_FILE} already calls forwardToPlatform: left as it is.`);
+      } else {
+        code = 6;
+        lines.push(
+          `${SCOPE_FILE} is already there, so it was left as it is. Add the import and the hook to its default function by hand:`,
+          `  import { forwardToPlatform } from "../utils/forwardToPlatform";`,
+          ...FORWARD_HOOK.split("\n"),
+        );
+      }
+      lines.push(
+        "Nothing was committed, pushed or deployed. Next, in that checkout:",
+        `  git checkout -b forward-to-platform && git add ${FORWARD_FILE} ${SCOPE_FILE} && git commit -m "Forward the old address to the Glow Platform"`,
+        "  git push -u origin forward-to-platform, then open a pull request against the Gadget branch (never main)",
+        `  glow migrate finish forward ${move} --pr <its URL>`,
+        "Whoever deploys the Source to Gadget (the Client, or the owner) merges it, deploys it to Gadget's production, and sets FORWARD_TO_PLATFORM to on there.",
+        `Then: glow migrate finish mark ${move} forward done`,
+      );
+      print(c, { move, wrote: [FORWARD_FILE, ...(scope === null ? [SCOPE_FILE] : [])], origin, keep, hookByHand: code === 6 }, () => lines);
+      return code;
+    },
+  },
+  {
+    path: ["migrate", "finish", "mark"],
+    usage: FINISH_MARK_USAGE,
+    summary: "Mark one item of a Move's finish done, kept on purpose with a reason, or open again (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["reason", "ref"],
+    async run(c) {
+      const [move, item, mark, ...extra] = c.args.positionals;
+      if (!move || !item || !mark || extra.length || c.args.rest !== null || !MOVE_NAME_ARG.test(move)) throw usage(FINISH_MARK_USAGE);
+      if (!FINISH_ITEMS.includes(item)) throw usage(`The items are ${FINISH_ITEMS.join(", ")}.`);
+      if (!["done", "kept", "open"].includes(mark)) throw usage(`The mark is done, kept or open. ${FINISH_MARK_USAGE}`);
+      const reason = flag(c.args, "reason");
+      const ref = flag(c.args, "ref");
+      notAKey(reason, "a reason");
+      notAKey(ref, "a pull request or a run");
+      if (mark === "kept" && !reason?.trim()) throw usage('Kept on purpose needs its reason: --reason "<why>". It is kept with the mark.');
+      const st = await c.api().ok("POST", `/moves/${move}/finish/marks`, { item, mark, ...(reason !== undefined ? { reason } : {}), ...(ref !== undefined ? { ref } : {}) });
+      const it = Array.isArray(st.items) ? st.items.find((i     ) => i.item === item) : null;
+      print(c, st, () => [`${clean(item)}: ${clean(it?.line ?? mark)}`, clean(st.line), `See the checklist: glow migrate finish ${move}`]);
+      return 0;
+    },
+  },
+  {
+    path: ["migrate", "reports", "delete"],
+    usage: "glow migrate reports delete <app>",
+    summary: "Delete every run report kept for an App, as a Move's finish step does; the runs stay listed (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["app"],
+    async run(c) {
+      if (c.args.positionals.length > 1 || c.args.positionals.some((p) => !APP_ARG.test(p)) || c.args.rest !== null) throw usage("glow migrate reports delete <app>");
+      const { app } = await appOf(c, 0);
+      const b = await c.api().ok("POST", `/apps/${app}/migrate/reports/delete`, {});
+      print(c, b, () => [`Deleted ${clean(b.deleted)} run report(s) kept for ${clean(b.app)}. The runs stay listed, each marked report deleted.`]);
+    },
+  },
+  {
+    path: ["migrate", "provision"],
+    usage: 'glow migrate provision <move> [--name "<Name>" --plan starter|standard|business] [--dev-shopify-app <client id>] [--client-agreed | --own-dev-app] [--json]',
+    summary: "Make a Move's App pair on the Client's live Shopify app, held and locked until the cutover; stops (exit 6) at each step that is someone else's (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["name", "plan", "dev-shopify-app", "client-agreed", "own-dev-app"],
+    async run(c) {
+      const u = 'glow migrate provision <move> [--name "<Name>" --plan starter|standard|business] [--dev-shopify-app <client id>] [--client-agreed | --own-dev-app]';
+      const [move, ...extra] = c.args.positionals;
+      if (!move || extra.length || c.args.rest !== null) throw usage(u);
+      for (const [v, what] of [[move, "a Move's name"], [flag(c.args, "name"), "an App's name"], [flag(c.args, "dev-shopify-app"), "a Shopify client ID"]]         ) notAKey(v, what);
+      if (!/^[a-z][a-z0-9-]{2,39}$/.test(move)) throw usage(`${clean(move)} is not a Move's name: the name glow migrate start gave it.`);
+      const body                          = {};
+      const name = flag(c.args, "name");
+      if (name !== undefined) body.name = name;
+      const plan = flag(c.args, "plan");
+      if (plan !== undefined && !["starter", "standard", "business"].includes(plan)) throw usage("--plan is starter, standard or business: the production App's plan, which its database login is made for.");
+      if (plan !== undefined) body.plan = plan;
+      const devApp = flag(c.args, "dev-shopify-app");
+      if (has(c.args, "own-dev-app") && (devApp !== undefined || has(c.args, "client-agreed")))
+        throw usage("--own-dev-app gives the Dev App a Shopify app of its own: it goes without --dev-shopify-app and --client-agreed, which are for the Source's development app.");
+      if (devApp !== undefined) {
+        if (!/^[A-Za-z0-9]{8,64}$/.test(devApp)) throw usage("--dev-shopify-app is the Source's development Shopify app's client ID.");
+        body.devShopifyApp = devApp;
+      }
+      if (has(c.args, "client-agreed")) body.clientAgreed = true;
+      if (has(c.args, "own-dev-app")) body.ownDevApp = true;
+      const api = c.api();
+      const again = `glow migrate provision ${move}`;
+      const until = c.now() + 15 * 60_000;
+      let follow = false;
+      let last = "";
+      for (;;) {
+        const r = await api.call("POST", `/moves/${move}/provision`, { ...body, follow });
+        if ((r.status === 409 && r.body?.error === "provision_busy") || ((r.status === 429 || r.status === 503) && r.retryAfterMs !== undefined)) {
+          if (c.now() > until) throw new CliError(`${refusal(r).message} Run ${again} again.`);
+          await sleepFor(c.sleep, Math.max(1000, r.retryAfterMs ?? 5000));
+          continue;
+        }
+        if (r.status < 200 || r.status >= 300) throw refusal(r);
+        follow = true;
+        const v = r.body ?? {};
+        const line = `${clean(v.step)}: ${v.status === "running" ? `Working on ${clean(v.step)}.` : clean(v.message)}`;
+        if (!c.json && line !== last) c.io.err(line);
+        last = line;
+        if (v.status === "running") {
+          if (c.now() > until) {
+            if (c.json) c.io.out(jsonOut(v));
+            throw new CliError(`glow migrate provision is still at ${clean(v.step)} after 15 minutes: it carries on where it is when you run ${again} again.`);
+          }
+          await sleepFor(c.sleep, Math.max(1000, Number(v.pollMs) || 0));
+          continue;
+        }
+        const stopLines = (stops       ) =>
+          stops.flatMap((s) => [`  ${clean(s.who)}: ${clean(s.what)}`, ...(s.command ? [`    ${clean(s.command)}`] : []), ...(s.page ? [`    ${clean(s.page)}`] : [])]);
+        const stops        = Array.isArray(v.stops) ? v.stops : [];
+        const ahead        = Array.isArray(v.ahead) ? v.ahead : [];
+        if (v.status === "done") {
+          const note = await moveDevNote(c, v);
+          print(c, { ...v, devNoteWritten: note.written }, () => [
+            clean(v.message),
+            ...table([
+              ["production App", `${clean(v.apps?.prod)} (${clean(v.plan)}, held on Shopify app ${clean(v.shopify?.prod)}, locked)`],
+              ["Dev App", `${clean(v.apps?.dev)} (Shopify app ${clean(v.shopify?.dev)}${v.shopify?.devAdopted ? ", the one the Client agreed to" : ""})`],
+            ]).map((l) => `  ${l}`),
+            ...note.lines,
+            `See every step of the Move: glow migrate status ${clean(v.move)}`,
+          ]);
+          return 0;
+        }
+        if (v.status === "waiting") {
+          print(c, v, () => [
+            "Waiting on:",
+            ...stopLines(stops),
+            ...(ahead.length ? ["Still to come, the owner's:", ...stopLines(ahead)] : []),
+            `Once that is done, run ${again} again: it carries on from ${clean(v.step)}.`,
+          ]);
+          return 6;
+        }
+        if (c.json) c.io.out(jsonOut(v));
+        else c.io.err(`Stopped at ${clean(v.step)}${v.code ? ` (${clean(v.code)})` : ""}. Run ${again} again once that is fixed.`);
+        return 1;
+      }
     },
   },
   {
@@ -1907,6 +4368,203 @@ export const COMMANDS            = [
       const b = await c.api().ok("POST", `/apps/${app}/migrate/key/delete`, { env });
       print(c, b, () => [b.deleted ? `Deleted ${app}'s stored Gadget key for ${clean(b.env)} (${clean(b.secret)}).` : `No Gadget key was stored for ${app}'s ${clean(b.env)}: nothing to delete.`]);
       if (b.reminder && !c.json) c.io.err(clean(b.reminder));
+    },
+  },
+  {
+    path: ["migrate", "settings"],
+    usage: "glow migrate settings <app> [--inventory <file>] [--json]",
+    summary: "Show every name a migrating App reads, where each value comes from, and which the App pair still lacks; --inventory uploads the Kit's assess list (names only)",
+    group: "Session",
+    audience: "developer",
+    flags: ["app", "inventory"],
+    async run(c) {
+      const u = "glow migrate settings <app> [--inventory <file>] [--json]";
+      noValuesGiven(c);
+      if (c.args.positionals.length > 1 || c.args.positionals.some((p) => !APP_ARG.test(p)) || c.args.rest !== null) throw usage(u);
+      const { app } = await appOf(c, 0);
+      const file = flag(c.args, "inventory");
+      let b     ;
+      if (file !== undefined) {
+        const inv = readInventory(file);
+        b = await c.api().ok("POST", `/moves/${app}/settings/names`, { entries: inv.entries, digest: inv.digest });
+        if (!c.json) c.io.err(`Uploaded ${clean(String(b.names))} names from ${clean(file)} (${inv.digest}).`);
+      } else {
+        b = await c.api().ok("GET", `/moves/${app}/settings`);
+      }
+      if (typeof b.apps?.dev === "string" && APP_ARG.test(b.apps.dev)) {
+        const seen = await devNamesOf(c, b);
+        if (seen) {
+          try {
+            b = await c.api().ok("POST", `/moves/${app}/settings/observed`, { app: b.apps.dev, names: seen.names });
+          } catch (error) {
+            if (!(error instanceof CliError)) throw error;
+            c.io.err(`glow: the Dev App's names were read but not recorded (${error.message}); its column shows the last ones recorded.`);
+          }
+        }
+      }
+      print(c, b, () => settingsLines(b));
+      return settingsStop(c, b);
+    },
+  },
+  {
+    path: ["migrate", "settings", "enter"],
+    usage: "glow migrate settings enter <app> [NAME...] [--env prod|dev]",
+    summary: "Enter a migrating App's missing settings and secrets at hidden prompts, for the production App and the Dev App, one release each (the App's owner)",
+    group: "Session",
+    audience: "developer",
+    flags: ["app", "env"],
+    async run(c) {
+      noValuesGiven(c);
+      if (c.args.rest !== null) throw usage("glow migrate settings enter <app> [NAME...] [--env prod|dev]");
+      if (!c.io.stdinIsTty || c.json)
+        throw usage("Use an interactive terminal: values are read only at hidden prompts, never from a pipe, a file or an argument. If someone else holds them, a Platform operator sends a page: glow migrate settings invite <app>.");
+      const env = settingsEnv(c, true);
+      const { app, rest } = await appOf(c, "names");
+      const b = await c.api().ok("GET", `/moves/${app}/settings`);
+      const wanted = enterable(b, rest);
+      const targets = (["prod", "dev"]         ).filter((e) => (env === "both" || env === e) && typeof b.apps?.[e] === "string");
+      const plan = targets.map((e) => ({ env: e, app: b.apps[e]          , names: wanted.filter((v) => rest.length || v[e] === "missing") }));
+      if (!plan.some((p) => p.names.length)) {
+        c.io.out(`Nothing to enter: every setting and secret ${app} reads has a value on ${targets.map((e) => b.apps[e]).join(" and ") || "its Apps"}, or is marked not needed. glow migrate settings ${app} shows them.`);
+        return;
+      }
+      const apis = new Map                                    ();
+      for (const p of plan) if (p.names.length) apis.set(p.env, await settingsApi(c, b, p.env, p.app));
+      c.io.err(`Each value is read at a hidden prompt and sent once, to the App's own API: it is never printed, logged or kept anywhere but Secret Manager and the App's service. Leave one empty to skip it.`);
+      const typed = new Map                ();
+      for (const p of plan) {
+        if (!p.names.length) continue;
+        const values                                                     = [];
+        for (const v of p.names) {
+          const kind = v.group === "secret" ? "secret" : "setting";
+          const same = p.env === "dev" && typed.has(v.name);
+          const got = stripNewline(Buffer.from(await c.io.prompt(`${v.name} (${kind}) for ${p.env === "prod" ? `${p.app}, production` : `the Dev App ${p.app}`}${same ? "; Enter for the same value as production" : ""} (not shown): `), "utf8"));
+          const value = got.length ? got : same ? typed.get(v.name)  : null;
+          if (!value) continue;
+          if (p.env === "prod") typed.set(v.name, value);
+          values.push({ name: v.name, secret: v.group === "secret", value: value.toString("base64") });
+        }
+        if (!values.length) {
+          c.io.err(`Nothing entered for ${p.app}.`);
+          continue;
+        }
+        const { api } = apis.get(p.env) ;
+        const out = await api.ok("POST", `/apps/${p.app}/migrate/settings`, { values });
+        if (c.json) c.io.out(jsonOut({ app: p.app, env: p.env, ...out }));
+        else
+          c.io.out(
+            `Entered ${(out.names ?? []).map(clean).join(", ")} on ${p.app} in config release ${clean(out.config?.id)} (${clean(out.config?.state)})${out.secrets?.length ? `; stored as secrets: ${out.secrets.map(clean).join(", ")}` : ""}. Follow it with glow status ${p.app}${p.env === "dev" ? ` --api ${apis.get(p.env) .base}` : ""}.`,
+          );
+      }
+      typed.clear();
+      if (!c.json) c.io.out(`See what is left: glow migrate settings ${app}`);
+    },
+  },
+  {
+    path: ["migrate", "settings", "invite"],
+    usage: "glow migrate settings invite <app> [NAME...] [--env prod|dev]",
+    summary: "Issue a page that takes a migrating App's missing settings and secrets from whoever holds them (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["app", "env"],
+    async run(c) {
+      noValuesGiven(c);
+      if (c.args.rest !== null) throw usage("glow migrate settings invite <app> [NAME...] [--env prod|dev]");
+      const env = settingsEnv(c, false)                  ;
+      const { app, rest } = await appOf(c, "names");
+      const b = await c.api().ok("GET", `/moves/${app}/settings`);
+      const target = b.apps?.[env];
+      if (typeof target !== "string" || !APP_ARG.test(target)) throw new CliError(`${app}'s ${env === "prod" ? "production" : "Dev"} App does not exist yet.`);
+      const names = enterable(b, rest).filter((v) => rest.length || v[env] === "missing");
+      if (!names.length) {
+        c.io.out(`Nothing to ask for: ${target} has every setting and secret it reads, or they are marked not needed.`);
+        return;
+      }
+      const { api, base } = await settingsApi(c, b, env, target);
+      const r = await api.ok("POST", `/apps/${target}/migrate/settings/invitations`, { names: names.map((v) => ({ name: v.name, secret: v.group === "secret" })) });
+      const page = String(r.page ?? "");
+      if (!/^\/migrate-settings\/[0-9a-f-]{36}#[A-Za-z0-9_-]{43}$/.test(page)) throw new CliError("The Platform answered without an invitation page.");
+      const apiFlag = base === c.base ? "" : ` --api ${base}`;
+      print(c, { ...r, url: `${base}${page}` }, () => [
+        `${base}${page}`,
+        `A settings Invitation for ${target} (${env === "prod" ? "production" : "dev"}): ${names.map((v) => v.name).join(", ")}. It stores them once, in one release, until ${when(r.expiresAt)}. Send it from your own mail to whoever holds these values, and to them alone: anyone holding it can set them on ${target}.`,
+        `See it with glow migrate settings invitations ${target}${apiFlag}; revoke it with glow migrate settings invitations revoke ${target} ${clean(r.invitation)}${apiFlag}.`,
+      ]);
+    },
+  },
+  {
+    path: ["migrate", "settings", "invitations"],
+    usage: "glow migrate settings invitations <app>",
+    summary: "An App's settings Invitations: open, used, revoked or expired (operator; --api for a Dev App's)",
+    group: "Session",
+    audience: "operator",
+    flags: ["app"],
+    async run(c) {
+      if (c.args.positionals.length > 1 || c.args.rest !== null) throw usage("glow migrate settings invitations <app>");
+      const { app } = await appOf(c, 0);
+      const b = await c.api().ok("GET", `/apps/${app}/migrate/settings/invitations`);
+      const list = Array.isArray(b.invitations) ? b.invitations : [];
+      print(c, b, () =>
+        list.length
+          ? table([["INVITATION", "NAMES", "ISSUED BY", "EXPIRES", "TRIES", "STATE"], ...list.map((i     ) => [clean(i.id), (Array.isArray(i.names) ? i.names : []).map((n     ) => clean(n?.name)).join(","), clean(i.issuedBy), when(i.expiresAt), clean(String(i.attempts)), clean(i.state) + (i.usedConfig ? ` (config ${clean(i.usedConfig)})` : "")])])
+          : [`${app} has no settings Invitation. Issue one with glow migrate settings invite ${app}.`],
+      );
+    },
+  },
+  {
+    path: ["migrate", "settings", "invitations", "revoke"],
+    usage: "glow migrate settings invitations revoke <app> <invitation id>",
+    summary: "Revoke a settings Invitation that has stored nothing: its page stops working (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["app"],
+    async run(c) {
+      const u = "glow migrate settings invitations revoke <app> <invitation id>";
+      if (c.args.rest !== null || c.args.positionals.length !== (flag(c.args, "app") ? 1 : 2)) throw usage(u);
+      const { app, rest } = await appOf(c, 1);
+      const [id, ...extra] = rest;
+      if (!id || extra.length) throw usage(u);
+      const b = await c.api().ok("POST", `/apps/${app}/migrate/settings/invitations/revoke`, { invitation: id });
+      print(c, b, () => [`Revoked settings Invitation ${clean(b.invitation)} of ${app}: its page no longer works.`]);
+    },
+  },
+  {
+    path: ["migrate", "settings", "mark"],
+    usage: 'glow migrate settings mark <app> <NAME> (--not-needed --reason "<why>" | --needed)',
+    summary: "Mark a name a migrating App reads as not needed for the move, with the reason, or as needed again (operator)",
+    group: "Session",
+    audience: "operator",
+    flags: ["app", "not-needed", "needed", "reason"],
+    async run(c) {
+      const u = 'glow migrate settings mark <app> <NAME> (--not-needed --reason "<why>" | --needed)';
+      noValuesGiven(c);
+      if (c.args.rest !== null) throw usage(u);
+      const { app, rest } = await appOf(c, "names");
+      const [name, ...extra] = rest;
+      if (!name || extra.length || !/^[A-Za-z_][A-Za-z0-9_]{0,99}$/.test(name)) throw usage(u);
+      const not = has(c.args, "not-needed");
+      if (not === has(c.args, "needed")) throw usage(u);
+      const reason = flag(c.args, "reason");
+      if (not && !reason?.trim()) throw usage('Say why it is not needed: --reason "<why>". It is kept with the mark.');
+      if (!not && reason !== undefined) throw usage("--reason goes with --not-needed.");
+      const b = await c.api().ok("POST", `/moves/${app}/settings/marks`, { name, mark: not ? "not-needed" : "needed", ...(not ? { reason } : {}) });
+      print(c, b, () => [not ? `Marked ${clean(b.name)} not needed for ${clean(b.move)}: ${clean(b.reason)}` : `Marked ${clean(b.name)} needed again for ${clean(b.move)}.`, `See the list: glow migrate settings ${app}`]);
+    },
+  },
+  {
+    path: ["migrate", "settings", "check"],
+    usage: "glow migrate settings check <app> --for rehearse|cutover",
+    summary: "Exit 0 when the App a rehearsal (the Dev App) or cutover (production) runs on has every name it reads, else 6 with what is missing",
+    group: "Session",
+    audience: "developer",
+    flags: ["app", "for"],
+    async run(c) {
+      const purpose = flag(c.args, "for");
+      if ((purpose !== "rehearse" && purpose !== "cutover") || c.args.positionals.length > 1 || c.args.rest !== null) throw usage("glow migrate settings check <app> --for rehearse|cutover");
+      const { app } = await appOf(c, 0);
+      const r = await c.api().ok("GET", `/moves/${app}/settings/check`, undefined, { for: purpose });
+      print(c, r, () => [clean(r.line)]);
+      return r.ready === true ? 0 : 6;
     },
   },
   {
@@ -2221,20 +4879,20 @@ export const COMMANDS            = [
   },
   {
     path: ["client", "pay-link"],
-    usage: "glow client pay-link <client> --app <name> --plan <plan> [--price <amount> --currency <usd|cad> [--term <months>]] [--name <billing name> --email <billing email>] | <client> --list | <client> <link-id> --revoke",
+    usage: "glow client pay-link <client> --app <name> --plan <plan> [--price <amount> --currency <usd|cad> [--term <months>]] [--name <billing name> --email <billing email>] | <client> --list | <client> <link-id> --revoke | <client> <link-id> --restore",
     summary: "Operator: a no-login payment link (30 days) where a Client agrees to an App's plan and adds a card; the first release then bills on that agreement",
     group: "Session",
     audience: "operator",
-    flags: ["app", "plan", "price", "currency", "term", "name", "email", "list", "revoke"],
+    flags: ["app", "plan", "price", "currency", "term", "name", "email", "list", "revoke", "restore"],
     async run(c) {
       const [client, id, ...extra] = c.args.positionals;
-      const shape = "glow client pay-link <client> --app <name> --plan <plan> [--price <amount> --currency <usd|cad> [--term <months>]] [--name <billing name> --email <billing email>], or <client> --list, or <client> <link-id> --revoke";
+      const shape = "glow client pay-link <client> --app <name> --plan <plan> [--price <amount> --currency <usd|cad> [--term <months>]] [--name <billing name> --email <billing email>], or <client> --list, or <client> <link-id> --revoke, or <client> <link-id> --restore";
       if (!client || extra.length) throw usage(shape);
       if (!/^[a-z][a-z0-9]{2,39}$/.test(client)) throw usage("That is not a Client id.");
       const app = flag(c.args, "app"), plan = flag(c.args, "plan"), name = flag(c.args, "name"), email = flag(c.args, "email");
-      const revoke = has(c.args, "revoke"), list = has(c.args, "list");
+      const revoke = has(c.args, "revoke"), list = has(c.args, "list"), restore = has(c.args, "restore");
       const price = flag(c.args, "price"), currency = flag(c.args, "currency"), term = flag(c.args, "term");
-      if ((list || revoke) && (price !== undefined || currency !== undefined || term !== undefined)) throw usage(shape);
+      if ((list || revoke || restore) && (price !== undefined || currency !== undefined || term !== undefined)) throw usage(shape);
       let contract                                                                            ;
       if (price !== undefined || currency !== undefined || term !== undefined) {
         if (price === undefined || currency === undefined) throw usage("A contract price names both its amount and its currency: --price 249 --currency cad (and --term <months>, 12 unless given).");
@@ -2244,10 +4902,17 @@ export const COMMANDS            = [
         contract = { monthlyCents: Math.round(Number(price) * 100), currency, termMonths: term === undefined ? 12 : Number(term) };
       }
       if (list) {
-        if (app !== undefined || plan !== undefined || revoke || id !== undefined) throw usage(shape);
+        if (app !== undefined || plan !== undefined || revoke || restore || id !== undefined) throw usage(shape);
         const b = await c.api().ok("GET", `/clients/${client}/pay-links`);
         const links        = Array.isArray(b.links) ? b.links : [];
         print(c, b, () => (links.length ? table([["LINK", "APP", "PLAN", "PRICE", "STATE", "MADE", "EXPIRES"], ...links.map((l) => [clean(l.id), clean(l.app), clean(l.plan), l.monthlyCents === undefined ? "-" : `${moneyOf(l.monthlyCents, l.currency)}${l.contract ? " (contract)" : ""}`, clean(l.state), when(l.createdAt), when(l.expiresAt)])]) : [`${client} has no payment link.`]));
+        return;
+      }
+      if (restore) {
+        if (!id || revoke || app !== undefined || plan !== undefined) throw usage(shape);
+        if (!/^pl_[A-Za-z0-9]{20}$/.test(id)) throw usage("That is not a payment link's id: glow client pay-link <client> --list shows them.");
+        const b = await c.api().ok("POST", `/clients/${client}/pay-links/restore`, { id });
+        print(c, b, () => [`Payment link ${clean(b.restored)} is put back: the Client's agreement on it stands. ${clean(b.revoked)}, which had replaced it with the same offer, is revoked.`]);
         return;
       }
       if (revoke) {
@@ -2349,11 +5014,11 @@ export const COMMANDS            = [
   },
   {
     path: ["app", "create"],
-    usage: 'glow app create "<Name>" [--client <client>] [--plan starter|standard|business] [--files] [--no-shopify] [--repo <owner/name>] [--organization <id>] [--email <billing email>] [--print]',
+    usage: 'glow app create "<Name>" [--client <client>] [--plan starter|standard|business] [--files] [--no-shopify] [--repo <owner/name>] [--organization <id>] [--email <billing email>] [--note <text>] [--print]',
     summary: "Create an App (a Shopify App, or with --no-shopify one without Shopify) and its Dev App on the Platform for your Client (developer preview, by invitation); run it again to resume",
     group: "Session",
     audience: "developer",
-    flags: ["client", "plan", "files", "no-shopify", "repo", "organization", "email", "print"],
+    flags: ["client", "plan", "files", "no-shopify", "repo", "organization", "email", "note", "print"],
     async run(c) {
       const [name, ...extra] = c.args.positionals;
       if (!name || extra.length) throw usage('glow app create "<Name>": one display name, quoted if it has spaces.');
@@ -2367,13 +5032,13 @@ export const COMMANDS            = [
       if (has(c.args, "files")) body.files = true;
       body.kind = has(c.args, "no-shopify") ? "plain" : "shopify";
       if (body.kind === "plain" && flag(c.args, "organization") !== undefined) throw usage("--organization names a Partner organization for the Shopify apps; an App made with --no-shopify has none.");
-      for (const k of ["repo", "organization", "email"]) {
+      for (const k of ["repo", "organization", "email", "note"]) {
         const v = flag(c.args, k);
         if (v !== undefined) body[k] = v;
       }
       const quote = (s        ) => /^[a-zA-Z0-9_./:@=-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
       const resumeArgs = ["glow", "app", "create", name];
-      for (const k of ["client", "plan", "files", "no-shopify", "repo", "organization", "email", "print"]) {
+      for (const k of ["client", "plan", "files", "no-shopify", "repo", "organization", "email", "note", "print"]) {
         if (has(c.args, k)) resumeArgs.push(`--${k}`, ...(["files", "no-shopify", "print"].includes(k) ? [] : [flag(c.args, k) ]));
       }
       resumeArgs.push("--api", c.base);
@@ -2443,6 +5108,7 @@ export const COMMANDS            = [
               `  ${clean(e.env)} (${clean(e.app)}): ${clean(e.url ?? "hostname unavailable")} — ${clean(e.message)}`,
               ...(e.follow ? [`    Follow: ${clean(e.follow)}`] : []),
             ]),
+            ...(has(c.args, "note") ? [] : [`Once it is listed in glow apps, say what it is for, so anyone can find out later: glow app note ${clean(v.apps?.prod)} "<text>"`]),
           ]);
           return 0;
         }
@@ -2540,6 +5206,30 @@ export const COMMANDS            = [
         "",
         `${clean(b.email)} signs in to Glow Intel with a one-time code sent to that address.`,
       ]);
+    },
+  },
+  {
+    path: ["app", "note"],
+    usage: 'glow app note <app> ["<text>" | --clear]',
+    summary: "What the App is and what it is for: read its note, or write it",
+    group: "Session",
+    audience: "developer",
+    flags: ["clear"],
+    async run(c) {
+      const [id, text, ...extra] = c.args.positionals;
+      notAKey(id, "an App id");
+      const clear = has(c.args, "clear");
+      if (!id || !APP_ARG.test(id) || extra.length || (clear && text !== undefined)) throw usage('glow app note <app> shows the note; glow app note <app> "<text>" writes it, in one quoted argument; --clear removes it.');
+      if (!clear && text === undefined) {
+        const b = await c.api().ok("GET", `/apps/${id}/note`);
+        print(c, b, () => [
+          `${clean(b.app?.id)}  ${clean(b.app?.name)}  (${clean(b.app?.repo)})`,
+          ...(b.note ? [...clean(b.note.text).split("\n"), `Written by ${clean(b.note.by)} at ${when(b.note.at)}.`] : [`No note. Say what it is and what it is for: glow app note ${clean(b.app?.id)} "<text>"`]),
+        ]);
+        return;
+      }
+      const b = await c.api().ok("POST", `/apps/${id}/note`, clear ? { clear: true } : { note: text });
+      print(c, b, () => [clean(b.message), ...(b.was ? ["It said:", ...clean(b.was).split("\n").map((l) => `  ${l}`)] : [])]);
     },
   },
   {
@@ -2668,22 +5358,33 @@ export const COMMANDS            = [
   },
   {
     path: ["tokens", "create"],
-    usage: "glow tokens create [app] --name <name> [--role developer|maintainer] [--days 1-90]",
-    summary: "A GLOW_TOKEN for CI: one App, your role at most, shown once",
+    usage: "glow tokens create [app] --name <name> [--role developer|maintainer] [--days 1-90] [--agent [--grant deploy] [--grant rollback]]",
+    summary: "A GLOW_TOKEN for CI, or with --agent for a coding agent: one App, your role at most, shown once",
     group: "Session",
     audience: "developer",
-    flags: ["app", "name", "role", "days"],
+    flags: ["app", "name", "role", "days", "agent", "grant"],
     async run(c) {
       const { app } = await appOf(c, 0);
       const name = flag(c.args, "name");
       if (!name) throw usage("--name is required (what the token is for, e.g. github-actions).");
       const days = flag(c.args, "days");
-      const b = await c.api().ok("POST", "/tokens", { app, role: flag(c.args, "role") ?? "developer", name, days: days === undefined ? undefined : Number(days) });
+      const agent = has(c.args, "agent");
+      const grants = c.args.flags.get("grant") ?? [];
+      if (grants.length && !agent) throw usage("--grant is for an agent token: add --agent.");
+      if (agent && flag(c.args, "role") !== undefined) throw usage("An agent token is a developer token: leave out --role.");
+      const b = await c.api().ok("POST", "/tokens", {
+        app,
+        role: flag(c.args, "role") ?? "developer",
+        name,
+        days: days === undefined ? undefined : Number(days),
+        ...(agent ? { agent: true, grants } : {}),
+      });
       if (c.json) {
         c.io.out(jsonOut(b));
         return;
       }
-      c.io.err(`GLOW_TOKEN ${clean(b.name)} (${clean(b.id)}): ${clean(b.role)} on ${clean(b.app)}, until ${when(b.expiresAt)}.`);
+      const kind = b.agent ? `agent token, ${b.agent.grants?.length ? `may ${b.agent.grants.map(clean).join(" and ")}` : "read only"}` : clean(b.role);
+      c.io.err(`GLOW_TOKEN ${clean(b.name)} (${clean(b.id)}): ${kind} on ${clean(b.app)}, until ${when(b.expiresAt)}.`);
       c.io.err(clean(b.message));
       c.io.out(b.token);
     },
@@ -2701,7 +5402,7 @@ export const COMMANDS            = [
       print(c, b, () =>
         table([
           ["TOKEN", "NAME", "APP", "ROLE", "CREATED BY", "EXPIRES", "LAST USED", "STATE"],
-          ...(b.tokens ?? []).map((t     ) => [clean(t.id), clean(t.name), clean(t.app), clean(t.role), clean(t.createdBy), when(t.expiresAt), when(t.lastUsedAt), t.revokedAt ? "revoked" : "live"]),
+          ...(b.tokens ?? []).map((t     ) => [clean(t.id), clean(t.name), clean(t.app), t.agent ? `agent${t.agent.grants?.length ? ` (${t.agent.grants.map(clean).join(", ")})` : " (read only)"}` : clean(t.role), clean(t.createdBy), when(t.expiresAt), when(t.lastUsedAt), t.revokedAt ? "revoked" : "live"]),
         ]),
       );
     },
@@ -2723,7 +5424,7 @@ export const COMMANDS            = [
   {
     path: ["status"],
     usage: "glow status [app]",
-    summary: "What serves, the pin, the kill switch, recent releases",
+    summary: "What serves, the Release Lock, the kill switch, recent releases",
     group: "Observe",
     audience: "developer",
     flags: ["app"],
@@ -2732,15 +5433,25 @@ export const COMMANDS            = [
       const b = await c.api().ok("GET", `/apps/${app}/status`);
       print(c, b, () => [
         `${clean(b.app?.id)}  ${clean(b.app?.name)}  (${clean(b.app?.repo)}@${clean(b.app?.branch)}, ${clean(b.app?.plan)})`,
+        `  note:      ${b.note ? noteLine(b.note) : `none; say what it is for with glow app note ${clean(b.app?.id)} "<text>"`}`,
         `  url:       ${clean(b.url)}`,
         `  serving:   ${clean(b.serving?.revision ?? "-")}  release ${clean(b.serving?.release ?? "-")}`,
         `  traffic:   ${(b.traffic ?? []).map((t     ) => `${clean(t.revision)} ${clean(t.percent)}%${t.tag ? ` (tag ${clean(t.tag)})` : ""}`).join(", ") || "-"}`,
-        `  pin:       ${b.pin ? `${clean(b.pin.revision)} by ${clean(b.pin.by)} at ${when(b.pin.at)}` : "none"}`,
+        `  lock:      ${lockLine(b, app) ?? "none"}`,
+        ...stopLines(b),
         `  kill switch: ${b.killSwitch?.tripped === null ? "unreadable" : b.killSwitch?.tripped ? `TRIPPED (${clean(b.killSwitch.reason)})` : "not tripped"}`,
         ...(b.worker ? [`  worker:    ${clean(b.worker.pool)} ${b.worker.state === "matches" ? `on the serving image, ${clean(b.worker.count)} instance(s)` : b.worker.state === "parked" ? "parked at 0" : b.worker.state === "drift" ? `ON ANOTHER IMAGE: ${clean(b.worker.message)}` : `unknown: ${clean(b.worker.message)}`}`] : []),
         "  releases:",
         ...(b.billing ? [`  billing:   not confirmed: ${clean(b.billing.sha).slice(0, 12)} holds before traffic for a yes to quote ${clean(b.billing.quote)}; see it with glow billing confirm ${clean(b.app?.id)}`] : []),
-        ...(b.releases ?? []).map((r     ) => `    ${clean(r.sha).slice(0, 12)}  ${clean(r.state)}${r.state === "running" ? ` at ${clean(r.step)}` : ""}${r.billing ? " (billing not confirmed)" : ""}  ${when(r.at)}${r.message || r.error ? `  ${clean(r.message || r.error)}` : ""}`),
+        ...(b.releases ?? []).flatMap((r     ) => {
+          const row = `    ${clean(r.sha).slice(0, 12)}  ${clean(r.state)}${r.state === "running" ? ` at ${clean(r.step)}` : ""}${r.billing ? " (billing not confirmed)" : ""}  ${when(r.at)}`;
+          const shopify = shopifyUnfinished(r);
+          if (shopify) {
+            const dup = r.error && r.shopify.reason && clean(r.error).includes(clean(r.shopify.reason));
+            return [`${row}${r.error && !dup ? `  ${clean(r.error)}` : ""}`, `      ${shopify}`];
+          }
+          return [`${row}${r.message || r.error ? `  ${clean(r.message || r.error)}` : ""}`];
+        }),
         ...((b.config ?? []).length ? ["  config releases:", ...b.config.map((x     ) => `    ${clean(x.id)}  ${clean(x.state)}  ${(x.changes ?? []).map(clean).join(", ")}`)] : []),
       ]);
     },
@@ -2762,19 +5473,21 @@ export const COMMANDS            = [
   },
   {
     path: ["logs"],
-    usage: "glow logs [app] [--since 1h] [--severity warning] [--source service|migrate|task] [--revision <rev>] [--execution <exec>] [--grep <text>] [--limit 100]",
+    usage: "glow logs [app] [--since 1h] [--severity warning] [--source service|migrate|task|build] [--commit <sha>] [--revision <rev>] [--execution <exec>] [--grep <text>] [--limit 100]",
     summary: "The App's recent log lines from Cloud Logging",
     group: "Observe",
     audience: "developer",
-    flags: ["app", "since", "severity", "source", "revision", "execution", "grep", "limit"],
+    flags: ["app", "since", "severity", "source", "commit", "revision", "execution", "grep", "limit"],
     async run(c) {
       const { app } = await appOf(c, 0);
       const q                                     = {};
-      for (const k of ["since", "severity", "source", "revision", "execution", "grep", "limit"]) q[k] = flag(c.args, k);
+      for (const k of ["since", "severity", "source", "commit", "revision", "execution", "grep", "limit"]) q[k] = flag(c.args, k);
+      if (q.commit && q.source !== "build") throw usage("--commit goes with --source build.");
       const b = await c.api().ok("GET", `/apps/${app}/logs`, undefined, q);
-      print(c, b, () => (b.entries ?? [])
+      const of = b.build ? [`Build ${clean(b.build.id)} of ${clean(b.build.sha).slice(0, 12)}: ${clean(b.build.status ?? "unknown").toLowerCase()}${b.build.step ? `, in step ${clean(b.build.step)}` : ""}${b.build.url ? ` ${clean(b.build.url)}` : ""}`] : [];
+      print(c, b, () => [...of, ...(b.entries ?? [])
         .filter((e     ) => clean(e.text).trim() || ["WARNING", "ERROR", "CRITICAL", "ALERT", "EMERGENCY"].includes(e.severity))
-        .map((e     ) => `${when(e.time)} ${clean(e.severity).padEnd(8)} ${e.where ? `[${clean(e.where)}] ` : ""}${clean(e.text).trim() ? clean(e.text) : "(no text; use --json)"}`));
+        .map((e     ) => `${when(e.time)} ${clean(e.severity).padEnd(8)} ${e.where ? `[${clean(e.where)}] ` : ""}${clean(e.text).trim() ? clean(e.text) : "(no text; use --json)"}`)]);
     },
   },
   {
@@ -3403,24 +6116,26 @@ export const COMMANDS            = [
   },
   {
     path: ["releases"],
-    usage: "glow releases [app] [--limit 20]",
+    usage: "glow releases [app] [--limit 20] [--rollback-target]",
     summary: "Recent releases and config releases",
     group: "Release",
     audience: "developer",
-    flags: ["app", "limit"],
+    flags: ["app", "limit", "rollback-target"],
     async run(c) {
       const { app } = await appOf(c, 0);
-      const b = await c.api().ok("GET", `/apps/${app}/releases`, undefined, { limit: flag(c.args, "limit") });
+      const b = await c.api().ok("GET", `/apps/${app}/releases`, undefined, { limit: flag(c.args, "limit"), ...(has(c.args, "rollback-target") ? { rollback: "1" } : {}) });
       print(c, b, () => [
-        ...(b.pin ? [`PINNED to ${clean(b.pin.revision)} by ${clean(b.pin.by)}: releases wait for glow unpin ${app}.`] : []),
+        ...(b.pin || b.lock ? [`LOCKED: ${lockLine(b, app)}.`] : []),
         ...table([
           ["RUN", "SHA", "STATE", "TRIGGER", "REVISION", "PUSHED", "FINISHED"],
           ...(b.releases ?? []).map((r     ) => [clean(r.id), clean(r.sha).slice(0, 12), r.state === "running" ? `running (${clean(r.step)}${r.billing ? ", billing not confirmed" : ""})` : clean(r.state), clean(r.trigger), clean(r.revision ?? "-"), when(r.pushedAt), when(r.finishedAt)]),
         ]).flatMap((line, i) => {
           const r = i > 0 ? (b.releases ?? [])[i - 1] : null;
           const why = r?.state === "running" && typeof r.message === "string" ? clean(r.message).replace(/\s+/g, " ").trim() : "";
-          return why ? [line, `  waiting: ${why}`] : [line];
+          const shopify = shopifyUnfinished(r);
+          return [line, ...(why ? [`  waiting: ${why}`] : []), ...(shopify ? [`  ${shopify}`] : [])];
         }),
+        ...(b.releases ?? []).filter((r     ) => r.attempt > 1).map((r     ) => `attempt ${clean(r.attempt)}, ${clean(r.sha).slice(0, 12)}; earlier: ${(r.attempts ?? []).map((x     ) => `${clean(x.attempt)} ${clean(x.state)} at ${clean(x.step)}${x.error ? ` (${clean(x.error).replace(/\s+/g, " ").trim().slice(0, 160)})` : ""}`).join("; ")}`),
         ...(b.releases ?? []).flatMap((r     ) => (r.warnings ?? []).map((w        ) => `warning, ${clean(r.sha).slice(0, 12)}: ${clean(w)}`)),
         ...((b.releases ?? []).some((r     ) => r.billing) ? [`A first release holds before traffic until its billing quote is confirmed: glow billing confirm ${app}.`] : []),
         ...((b.config ?? []).length ? ["", ...table([["CONFIG", "STATE", "REVISION", "CHANGES"], ...b.config.map((x     ) => [clean(x.id), clean(x.state), clean(x.revision ?? "-"), (x.changes ?? []).map(clean).join(", ")])])] : []),
@@ -3429,14 +6144,14 @@ export const COMMANDS            = [
   },
   {
     path: ["deploy"],
-    usage: "glow deploy [app] [--wait]",
-    summary: "Release the branch head now, through every gate a push goes through",
+    usage: "glow deploy [app] [--retry] [--wait]",
+    summary: "Release the branch head now, through every gate a push goes through (--retry: run its failed release again)",
     group: "Release",
     audience: "developer",
-    flags: ["app", "wait"],
+    flags: ["app", "retry", "wait"],
     async run(c) {
       const { app } = await appOf(c, 0);
-      const b = await c.api().ok("POST", `/apps/${app}/deploy`);
+      const b = await c.api().ok("POST", `/apps/${app}/deploy`, has(c.args, "retry") ? { retry: true } : undefined);
       print(c, b, () => [clean(b.message)]);
       if (!has(c.args, "wait")) return;
       return follow(c, `Release ${b.run}`, async () => {
@@ -3448,23 +6163,64 @@ export const COMMANDS            = [
   },
   {
     path: ["rollback"],
-    usage: "glow rollback [app] [--to <sha or revision>] [--shopify]",
-    summary: "Pin an earlier release and move all traffic to it (--shopify: also release its Shopify app version)",
+    usage: "glow rollback [app] [--to <sha or revision>] [--shopify] [--yes]",
+    summary: "Pin an earlier release and move all traffic to it (--shopify: also release its Shopify app version); lists the migrations that stay, and asks when one removed data",
     group: "Release",
     audience: "developer",
-    flags: ["app", "to", "shopify"],
+    flags: ["app", "to", "shopify", "yes"],
     async run(c) {
       const { app } = await appOf(c, 0);
-      const b = await c.api().ok("POST", `/apps/${app}/rollback`, { to: flag(c.args, "to"), ...(has(c.args, "shopify") ? { shopify: true } : {}) });
+      const ask = { to: flag(c.args, "to"), ...(has(c.args, "shopify") ? { shopify: true } : {}), ...(has(c.args, "yes") ? { confirm: true } : {}) };
+      let r = await c.api().call("POST", `/apps/${app}/rollback`, ask);
+      if (r.status === 409 && r.body?.error === "confirm_required" && r.body.question && r.body.to && c.io.stdinIsTty && !c.json) {
+        c.io.err(clean(r.body.question));
+        const q = `Roll ${clean(app)} back to ${clean(r.body.to)} anyway? [y/N] `;
+        const a = (await (c.io.ask ? c.io.ask(q) : c.io.prompt(q))).trim();
+        if (!/^(y|yes)$/i.test(a)) {
+          c.io.err("Nothing was moved.");
+          return 1;
+        }
+        r = await c.api().call("POST", `/apps/${app}/rollback`, { ...ask, to: r.body.to, confirm: true });
+      }
+      if (r.status < 200 || r.status >= 300) throw refusal(r);
+      const b = r.body;
       print(c, b, () => [clean(b.message)]);
       const shopifyBad = b.shopify && b.shopify.status !== "released" && b.shopify.status !== "already";
       return b.moved === false || shopifyBad ? 1 : 0;
     },
   },
   {
+    path: ["lock"],
+    usage: 'glow lock [app] --reason "<text>" [--hold]',
+    summary: "Hold the App's releases, with a reason everyone sees; what serves now stays. --hold also puts it to sleep",
+    group: "Release",
+    audience: "developer",
+    flags: ["app", "reason", "hold"],
+    async run(c) {
+      const { app } = await appOf(c, 0);
+      const reason = (flag(c.args, "reason") ?? "").trim();
+      if (!reason) throw usage('glow lock [app] --reason "<text>": --reason is required, why releases must wait (at most 200 characters; it is shown to everyone who meets the lock).');
+      const b = await c.api().ok("POST", `/apps/${app}/lock`, has(c.args, "hold") ? { reason, hold: true } : { reason });
+      print(c, b, () => [clean(b.message)]);
+    },
+  },
+  {
+    path: ["unlock"],
+    usage: "glow unlock [app]",
+    summary: "Lift the Release Lock, or a rollback's pin: the newest waiting release continues, and an App on hold wakes",
+    group: "Release",
+    audience: "developer",
+    flags: ["app"],
+    async run(c) {
+      const { app } = await appOf(c, 0);
+      const b = await c.api().ok("POST", `/apps/${app}/unlock`);
+      print(c, b, () => [clean(b.message)]);
+    },
+  },
+  {
     path: ["unpin"],
     usage: "glow unpin [app]",
-    summary: "Lift the pin: waiting releases continue",
+    summary: "Another name for glow unlock",
     group: "Release",
     audience: "developer",
     flags: ["app"],
@@ -3472,6 +6228,65 @@ export const COMMANDS            = [
       const { app } = await appOf(c, 0);
       const b = await c.api().ok("POST", `/apps/${app}/unpin`);
       print(c, b, () => [clean(b.message)]);
+    },
+  },
+  {
+    path: ["agent-release", "status"],
+    usage: "glow agent-release status [app]",
+    summary: "Whether an agent token granted deploy may release the App to production (its agent release latch; off by default)",
+    group: "Release",
+    audience: "developer",
+    flags: ["app"],
+    async run(c) {
+      const { app } = await appOf(c, 0);
+      const b = await c.api().ok("GET", `/apps/${app}/agent-release`);
+      print(c, b, () => [
+        b.on
+          ? `The agent release latch is on for ${clean(b.app)}: an agent token granted deploy may release it to production. Turned on by ${clean(b.turnedOnBy)} on ${clean(String(b.turnedOnAt ?? "").slice(0, 10))}.`
+          : `The agent release latch is off for ${clean(b.app)}: no agent token releases it to production. A maintainer turns it on with glow agent-release on ${clean(b.app)}.`,
+        clean(b.warning),
+      ]);
+    },
+  },
+  {
+    path: ["agent-release", "on"],
+    usage: "glow agent-release on [app] [--yes]",
+    summary: "Let agent tokens granted deploy release the App to production (a maintainer, signed in; shows what a rollback does not undo, and asks)",
+    group: "Release",
+    audience: "developer",
+    flags: ["app", "yes"],
+    async run(c) {
+      const { app } = await appOf(c, 0);
+      const now = await c.api().ok("GET", `/apps/${app}/agent-release`);
+      if (now.on) {
+        print(c, now, () => [`The agent release latch is already on for ${clean(now.app)} (turned on by ${clean(now.turnedOnBy)}). Nothing was changed.`]);
+        return 0;
+      }
+      const interactive = c.io.stdinIsTty && !c.json;
+      if (!has(c.args, "yes")) {
+        if (!interactive) throw usage(`${clean(now.warning)} To turn it on without a terminal, run glow agent-release on ${clean(app)} --yes.`);
+        c.io.err(clean(now.warning));
+        const a = (await (c.io.ask ? c.io.ask(`Turn the agent release latch on for ${clean(app)}? [y/N] `) : c.io.prompt(`Turn the agent release latch on for ${clean(app)}? [y/N] `))).trim();
+        if (!/^(y|yes)$/i.test(a)) {
+          c.io.err("Nothing was changed: the latch stays off.");
+          return 1;
+        }
+      }
+      const b = await c.api().ok("POST", `/apps/${app}/agent-release/on`, { confirm: true });
+      print(c, b, () => [`The agent release latch is on for ${clean(b.app)}: an agent token granted deploy may now release it to production. Turn it off with glow agent-release off ${clean(b.app)}.`]);
+    },
+  },
+  {
+    path: ["agent-release", "off"],
+    usage: "glow agent-release off [app]",
+    summary: "Stop agent tokens releasing the App to production (a maintainer, signed in); takes effect on their next call",
+    group: "Release",
+    audience: "developer",
+    flags: ["app"],
+    async run(c) {
+      const { app } = await appOf(c, 0);
+      const b = await c.api().ok("POST", `/apps/${app}/agent-release/off`, {});
+      print(c, b, () => [b.changed ? `The agent release latch is off for ${clean(b.app)}: no agent token releases it to production.` : `The agent release latch was already off for ${clean(b.app)}. Nothing was changed.`]);
     },
   },
   {
@@ -3641,8 +6456,9 @@ export const COMMANDS            = [
         `    ${clean(l.period)}  events      ${usd(l.usd)}  ${clean(l.units)} x 100k${late(l)}`,
         ...(l.busyHours ? [`    ${clean(l.period)}  busy hours  ${usd(l.busyHours.usd)}  ${clean(l.busyHours.units)} h${late(l.busyHours)}`, `    ${clean(l.period)}  total       ${usd(l.totalUsd)}`] : []),
       ];
+      const plan = b.extra ? `${clean(b.extra)} Extra App  (group plan: ${clean(b.plan)})` : clean(b.plan);
       print(c, b, () => [
-        `${clean(b.app)}  ${clean(b.plan)}  (client ${clean(b.client)}, ${b.billingMode === "external" ? "invoice-billed" : `Stripe: ${clean(b.subscription ?? "no subscription")}`})`,
+        `${clean(b.app)}  ${plan}  (client ${clean(b.client)}, ${b.billingMode === "external" ? "invoice-billed" : `Stripe: ${clean(b.subscription ?? "no subscription")}`})`,
         ...(b.confirm ? [`  billing not confirmed: the first release ${clean(b.confirm.sha).slice(0, 12)} holds before traffic for a yes to quote ${clean(b.confirm.quote)}; glow billing confirm ${clean(b.app)}`] : []),
         `  month:     ${clean(b.month)}  events ${events}${b.eventsRead === false ? "; " : " of "}${num(b.allowance)} included  (usage through ${clean(b.usageThrough ?? "-")})`,
         `  busy hours: ${busy}`,
@@ -4060,7 +6876,7 @@ export const COMMANDS            = [
   {
     path: ["mcp"],
     usage: "glow mcp",
-    summary: "An MCP server on stdio: read-only tools (status, logs, releases, previews, run status, env status, billing status) for a coding agent",
+    summary: "An MCP server on stdio for a coding agent: read tools (status, logs, releases, previews, run status, env status, billing status, agent release status), and deploy, unpin and rollback for an agent token granted them",
     group: "Observe",
     audience: "developer",
     flags: [],
@@ -4281,19 +7097,51 @@ const MCP_MAX_TEXT = 256 * 1024;
 const MCP_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
 const APP_PROP = "The App id. Optional when you have only one App (or GLOW_APP is set).";
 export const MCP_TOOLS            = [
-  { name: "status", path: ["status"], flags: {}, description: "What serves, the pin, the kill switch and recent releases for an App (glow status)." },
+  { name: "status", path: ["status"], flags: {}, description: "What serves, the Release Lock (who, when, why), the kill switch and recent releases for an App (glow status)." },
   {
     name: "logs",
     path: ["logs"],
     description: "The App's recent log lines from Cloud Logging (glow logs).",
-    flags: { since: "How far back, such as 1h or 30m.", severity: "Minimum severity, such as warning.", source: "service, migrate or task.", revision: "Only this revision.", execution: "Only this task or job execution.", grep: "Only lines containing this text.", limit: "Most lines to return (a number)." },
+    flags: { since: "How far back, such as 1h or 30m.", severity: "Minimum severity, such as warning.", source: "service, migrate, task or build (a release's image build).", commit: "With source build: the release's commit sha. Default: the newest release that built.", revision: "Only this revision.", execution: "Only this task or job execution.", grep: "Only lines containing this text.", limit: "Most lines to return (a number)." },
   },
   { name: "releases", path: ["releases"], flags: { limit: "Most releases to return (a number)." }, description: "Recent releases and config releases (glow releases)." },
   { name: "previews", path: ["previews"], flags: {}, description: "The App's pull-request previews and their state; it does not open or share one (glow previews)." },
   { name: "run_status", path: ["run", "status"], flags: {}, id: "run", description: "Whether a one-off `glow run` finished (glow run status). It does not wait. isError is true for a failed run, even when the read succeeded." },
   { name: "env_status", path: ["env", "status"], flags: {}, id: "release", description: "Where a config release (env or secrets) is: names and state only, never values (glow env status). It does not wait. isError is true for a failed or refused release, even when the read succeeded." },
   { name: "billing_status", path: ["billing", "status"], flags: {}, description: "Plan, this month's webhook events and busy hours (Starter: this week's) against what the plan includes, the overage cap, and a pause and when it ends, if the signed-in person may read billing (glow billing status)." },
+  { name: "agent_release_status", path: ["agent-release", "status"], flags: {}, description: "Whether an agent token granted deploy may release the App to production: its agent release latch, which a maintainer turns on and is off by default (glow agent-release status)." },
+  {
+    name: "deploy",
+    path: ["deploy"],
+    flags: {},
+    grant: "deploy",
+    description:
+      "Release the branch head to production now, through every gate a push goes through (glow deploy). Only with an agent token granted deploy, and only while the App's agent release latch is on. It does not wait: follow the release with the releases tool. A rollback only puts an earlier revision of the code back: it does not undo database migrations, changes to data, or mail already sent.",
+  },
+  {
+    name: "unpin",
+    path: ["unpin"],
+    flags: {},
+    grant: "deploy",
+    description: "Lift the App's Release Lock or pin so the newest waiting release goes out to production (glow unlock). Only when whoever set it agrees: its reason is in the status tool. Only with an agent token granted deploy, and only while the App's agent release latch is on.",
+  },
+  {
+    name: "rollback",
+    path: ["rollback"],
+    flags: { to: "The release to go back to: a commit sha or a revision. Leave it out for the release before the one serving." },
+    grant: "rollback",
+    description:
+      "Pin an earlier release and move all traffic to it (glow rollback). Only with an agent token granted rollback. It puts back only the code: it does not undo database migrations, changes to data, or mail already sent. When a migration that stays behind removed data, or that cannot be told, it is refused with the list and the command that confirms: show both to a person and let them decide, never confirm it yourself. isError is true when nothing moved.",
+  },
 ];
+const MCP_READ_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const MCP_RELEASE_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+async function mcpGrants(c     )                    {
+  if (!c.env.GLOW_TOKEN?.trim()) return [];
+  const b = await c.api().ok("GET", "/whoami");
+  const g = b?.token?.agent?.grants;
+  return Array.isArray(g) ? g.filter((x         ) => x === "deploy" || x === "rollback") : [];
+}
 function mcpSchema(t         ) {
   const properties                          = { app: { type: "string", description: APP_PROP } };
   const required           = [];
@@ -4379,6 +7227,14 @@ async function serveMcp(c     , lines                              )            
   const fail = (id         , code        , message        ) => send({ jsonrpc: "2.0", id, error: { code, message } });
   const pending = new Set               ();
   let state                                   = "new";
+  let grantsP                               ;
+  const grants = ()                    => (grantsP ??= mcpGrants(c).catch(() => ((grantsP = undefined), [])));
+  const track = (id         , work                        ) => {
+    const p                = work().then((result) => reply(id, result)).catch(() => {
+      fail(id, -32603, "Internal error.");
+    }).finally(() => pending.delete(p));
+    pending.add(p);
+  };
   const validId = (id         ) => typeof id === "string" || (typeof id === "number" && Number.isInteger(id));
   const handle = (line        )       => {
     let m     ;
@@ -4405,19 +7261,27 @@ async function serveMcp(c     , lines                              )            
         }
         case "ping":
           return reply(m.id, {});
-        case "tools/list":
-          return reply(m.id, { tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: mcpSchema(t), annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } })) });
+        case "tools/list": {
+          const list = (granted          ) => ({
+            tools: MCP_TOOLS.filter((t) => !t.grant || granted.includes(t.grant)).map((t) => ({ name: t.name, description: t.description, inputSchema: mcpSchema(t), annotations: t.grant ? MCP_RELEASE_ANNOTATIONS : MCP_READ_ANNOTATIONS })),
+          });
+          if (!c.env.GLOW_TOKEN?.trim()) return reply(m.id, list([]));
+          if (pending.size >= MCP_MAX_PENDING) return fail(m.id, -32000, "Server busy: at most eight requests may run at once; retry after a response.");
+          return track(m.id, async () => list(await grants()));
+        }
         case "tools/call": {
           const t = typeof m.params?.name === "string" ? MCP_TOOLS.find((x) => x.name === m.params.name) : undefined;
           if (!t) return fail(m.id, -32602, `Unknown tool: ${clean(m.params?.name)}.`);
           const a = m.params.arguments ?? {};
           if (typeof a !== "object" || Array.isArray(a)) return fail(m.id, -32602, "arguments must be an object.");
           if (pending.size >= MCP_MAX_PENDING) return fail(m.id, -32000, "Server busy: at most eight tool calls may run at once; retry after a response.");
-          const p = mcpCall(c, t, a).then(result => reply(m.id, result)).catch(() => {
-            fail(m.id, -32603, "Internal error.");
-          }).finally(() => pending.delete(p));
-          pending.add(p);
-          return;
+          return track(m.id, async () => {
+            if (t.grant && !(await grants()).includes(t.grant)) {
+              const text = `glow: ${t.name} runs only with an agent token granted ${t.grant} in GLOW_TOKEN; create one with glow tokens create --agent --grant ${t.grant}.`;
+              return { content: [{ type: "text", text }], isError: true };
+            }
+            return mcpCall(c, t, a);
+          });
         }
         default:
           return fail(m.id, -32601, `Method not found: ${clean(m.method)}.`);
@@ -4626,6 +7490,32 @@ function processIo()     {
       }
     },
     lines: () => mcpInputLines(process.stdin),
+    async terminal(shown, question) {
+      let fd        ;
+      try {
+        fd = openSync("/dev/tty", "r+");
+      } catch {
+        return null;
+      }
+      try {
+        if (!isatty(fd)) return null;
+        if (!process.stdout.isTTY && shown.length) writeSync(fd, `${shown.join("\n")}\n`);
+        writeSync(fd, question);
+        let typed = "";
+        const buf = Buffer.alloc(1024);
+        while (!typed.includes("\n")) {
+          const n = readSync(fd, buf, 0, buf.length, null);
+          if (n <= 0) return "";
+          typed += buf.subarray(0, n).toString("utf8");
+          if (typed.length > 4096) return "";
+        }
+        return typed.split("\n")[0].trim();
+      } catch {
+        return null;
+      } finally {
+        closeSync(fd);
+      }
+    },
     openUrl(url) {
       const [cmd, args] = process.platform === "darwin" ? ["open", [url]] : process.platform === "win32" ? ["explorer.exe", [url]] : ["xdg-open", [url]];
       try {

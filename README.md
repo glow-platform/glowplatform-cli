@@ -54,9 +54,11 @@ Accepting is agreeing to the Glow Platform terms of service: `glow invite accept
 **See what's going on**
 
 ```sh
-glow apps                           # the Apps you can act on
+glow apps                           # the Apps you can act on, and what each is for; --search finds one
+glow app note my-app                # what the App is for; add "<text>" to write it
 glow status my-app                  # what's serving, the pin, the kill switch, recent releases
 glow logs my-app --since 1h         # recent log lines; also --severity, --source, --grep, --limit
+glow logs my-app --source build     # the newest release's build log, or another's with --commit
 glow open my-app                    # open the App in a browser
 ```
 
@@ -64,15 +66,17 @@ glow open my-app                    # open the App in a browser
 
 ```sh
 glow deploy my-app --wait           # release the branch head now, through every gate a push goes through
+glow deploy my-app --retry          # run its failed release again, when the cause was not the code
 glow releases my-app                # recent releases and config releases
 glow rollback my-app                # pin an earlier release and move all traffic to it
-glow unpin my-app                   # lift the pin, so waiting releases carry on
+glow lock my-app --reason "<text>"  # hold the App's releases; what serves now stays
+glow unlock my-app                  # lift the lock or the pin, so the newest waiting release carries on
 glow previews my-app                # your pull-request previews
 glow previews open my-app <pr>      # open one, signed in with your GitHub access
 glow previews share my-app <pr>     # a 24-hour link for a reviewer without a sign-in
 ```
 
-`glow rollback --to <sha or revision>` picks the release, and `--shopify` also releases the Shopify app version that was live then.
+`glow rollback --to <sha or revision>` picks the release, and `--shopify` also releases the Shopify app version that was live then. A rollback never changes the database: it lists the migrations that stay, and asks first when one of them removed data. Without a terminal it stops and prints the command that confirms. A coding agent should put that question to a person.
 
 **Configure it**
 
@@ -106,14 +110,23 @@ glow billing portal                 # Stripe's portal: change the card, see your
 **Moving an App from Gadget**
 
 ```sh
+glow migrate status my-app          # every step of the move: done, waiting on whom, or not started, and what is next
 glow migrate key set my-app --gadget-app <slug>
+glow migrate run my-dev-app count  # then export, compare and handover, run by the Platform
+glow migrate rehearse my-app       # the whole rehearsal on the Dev App, from your App's checkout
+glow migrate settings my-app        # every setting the App reads, where its value comes from, and which your Apps lack
+glow migrate settings enter my-app  # type the missing ones at hidden prompts: one release for each App
 ```
 
-The move reads your App's records from Gadget with a system-admin API key. This prints the steps to make one in Gadget's editor, then reads the key at a hidden prompt, tests it and stores it. It needs the maintainer role, and `--env <slug>` picks a Gadget environment other than production. `glow migrate key show my-app` lists the keys you have stored, with what each can do and when it was stored, never the key itself.
+The move reads your App's records from Gadget with a system-admin API key. This prints the steps to make one in Gadget's editor, then reads the key at a hidden prompt, tests it and stores it. It needs the maintainer role, and `--env <slug>` picks a Gadget environment other than production. `glow migrate key show my-app` lists the keys you have stored, with what each can do and when it was stored, never the key itself. `glow migrate run` then runs each Gadget step on the Dev App as a job under your App's own identities, with that key for the one run and nothing left behind afterwards: count before export, then compare and the token handover. It exits 0 complete, 4 incomplete and worth running again, 3 refused, 1 failed and 6 when it waits on someone, and names who and the one command. `glow migrate runs my-dev-app` lists the runs. `glow migrate rehearse my-app` does the whole rehearsal in one command: it checks your types snapshot, counts, exports until a second pass changes nothing, compares with your cases file and hands over a dev store's token, stops only for the Install click and a protected customer data request (run it again to carry on), and records the result the cutover needs. Production runs are a Platform operator's, and so is the cutover sitting, which we hold with you: it checks everything and shows each step and the undo first, and the switch starts only when the Platform's owner gives the go at a terminal. A coding agent reads `glow migrate status my-app --json` before it acts on the move.
+
+`glow migrate settings` handles names only. You type each value at a hidden prompt, never on the command line, and a coding agent never sees one. `glow migrate settings check my-app --for cutover` exits 0 when the production App has them all.
 
 **Coding agents**
 
-`glow mcp` is an MCP server on stdio with read-only tools (status, logs, releases, previews, run status, env status, billing status). Point your coding agent's MCP config at the command `glow mcp`.
+`glow mcp` is an MCP server on stdio with read tools (status, logs, releases, previews, run status, env status, billing status, agent release status). Point your coding agent's MCP config at the command `glow mcp`.
+
+To give the agent less than you have, make it its own token and put it in the MCP config's `env` as `GLOW_TOKEN`: `glow tokens create my-app --name my-agent --agent` reads and changes nothing, and `--grant rollback` lets it roll back too. `--grant deploy` releases to production only on an App whose agent release latch a maintainer turned on with `glow agent-release on`. With an agent token so granted, `glow mcp` also offers `rollback`, and `deploy` and `unpin`; a person's session never gets them. Every call it makes is audited under that token.
 
 `glow` exits 0 when it's done, 1 when the Platform refused or something failed, and 2 for a usage error (in which case nothing was sent).
 
