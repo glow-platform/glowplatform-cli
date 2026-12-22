@@ -8,7 +8,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-export const VERSION = "0.5.1";
+export const VERSION = "0.5.2";
 const SURVEY_ANSWER = 2;
 export const DEFAULT_API = "https://api.glowplatform.app";
 export const SECRET_MAX_BYTES = 64 * 1024;
@@ -747,12 +747,16 @@ async function cutoverPlan(c     , move        , st     , o                     
       throw usage(`--source-plan ${sp}: not a readable JSON file (the Source's QuietAndForward plan).`);
     }
   }
-  const body = { types, sourcePlan, ...(o.sub ? { subscriptions: o.sub } : {}) };
+  const body = { types, sourcePlan, encryptedColumns: encryptedColumnsIn(dir), ...(o.sub ? { subscriptions: o.sub } : {}) };
   const b = await c.api().ok("POST", `/moves/${move}/cutover/plan`, body);
   const plan = b.plan ?? {};
   const checks        = Array.isArray(plan.checks) ? [...plan.checks] : [];
   if (!o.planned) checks.push({ name: "planned", ok: false, line: "No planned config was given: the post-switch check compares the live Shopify app against it.", who: "the operator", command: `shopify app info --json > planned.json, then --planned planned.json` });
   if (!typesFile || bytes === null) checks.push({ name: "types", ok: false, line: `No type snapshot found in ${dir} (looked for ${REHEARSE_TYPES.join(", ")}).`, who: "the operator", command: `glow migrate cutover ${move} --dir <the App's checkout>` });
+  const git = async (...args          ) => (await autoExec(c, "git", ["-C", dir, ...args], dir)).out.join("\n").trim();
+  const [head, edited] = [await git("rev-parse", "HEAD"), await git("status", "--porcelain", "--", ENCRYPTED_COLUMNS)];
+  if (plan.release?.sha && /^[0-9a-f]{40}$/.test(head) && (head !== plan.release.sha || edited))
+    checks.push({ name: "checkout", ok: false, line: head !== plan.release.sha ? `${dir} is at ${head.slice(0, 12)}, and the plan releases ${clean(plan.release.sha).slice(0, 12)}: what was read from it may not be what goes live.` : `${ENCRYPTED_COLUMNS} in ${dir} has changes that are not committed, so the release does not have them.`, who: "the operator", command: head !== plan.release.sha ? `git -C ${dir} fetch origin && git -C ${dir} switch --detach ${clean(plan.release.sha)}` : `git -C ${dir} status` });
   const ready = plan.ready === true && checks.every((x) => x.ok);
   const lines = [
     `Cutover of ${clean(move)}${plan.app ? ` (production App ${clean(plan.app)})` : ""}: the plan. Nothing has changed, and nothing reaches Shopify, before the go.`,
@@ -882,6 +886,7 @@ async function cutoverSitting(c     , move        , first     , o               
   };
   const exportsUntil = async (step        , ref               , redactionsOk         )                         => {
     let run      = ref ? await runOf(ref) : null;
+    let made                = null;
     if (run?.state === "stopped") run = null;
     if (run?.state === "conflicts") run = laterExport((await api.ok("GET", `/apps/${app}/migrate/runs`)).runs, run) ?? run;
     for (let i = 0; i < CUTOVER_RERUNS * 2; i++) {
@@ -889,6 +894,7 @@ async function cutoverSitting(c     , move        , first     , o               
         const s = await exportRun(step);
         if (s.code !== undefined) return s.code;
         run = s.run;
+        made = run.id;
       }
       run = await follow(run);
       if (run.kind === "redeliver") {
@@ -897,7 +903,14 @@ async function cutoverSitting(c     , move        , first     , o               
         continue;
       }
       if (run.state === "complete" || (redactionsOk && run.state === "redactions-waiting")) {
-        await record(step, "done", run.id, run.state === "complete" ? undefined : "redaction requests listed: re-delivered next");
+        const r = await api.call("POST", `/moves/${move}/cutover/steps`, { step, state: "done", ref: run.id, ...(run.state === "complete" ? {} : { note: "redaction requests listed: re-delivered next" }) });
+        if (r.status === 409 && r.body?.error === "unreadable_encrypted") {
+          if (made === run.id) return wait(`a maintainer of ${app}`, `${step}: ${r.body?.message ?? "the App could not read what it stores encrypted"}`);
+          run = null;
+          continue;
+        }
+        if (r.status < 200 || r.status >= 300) throw refusal(r);
+        done.push(step);
         return null;
       }
       if (run.state === "incomplete-rerun") {
@@ -951,6 +964,11 @@ async function cutoverSitting(c     , move        , first     , o               
     }
     return wait("the ops lane", "The handover could not be prepared with its grant in hand after 3 tries: the repoint waits for it.", `glow migrate runs ${app}`);
   };
+  const unreadableStop = async (why        )                  => {
+    const held = await heldHandover();
+    if (held) await api.ok("POST", `/apps/${app}/migrate/runs/${encodeURIComponent(held.id)}/abandon`, {});
+    return wait("the operator", `The repoint was not released: ${why}`, `glow migrate run ${app} export --gadget-env production --confirm-env production`, held ? [`The prepared handover ${held.id} was given up, so the export can run. If it answers run_busy, the ops lane is still taking the key's read back: run it again in a few minutes.`] : []);
+  };
   const launchHandover = async (run     )                      => {
     const r = await api.call("POST", `/apps/${app}/migrate/runs/${encodeURIComponent(run.id)}/launch`, { repointed: true });
     if (r.status === 409 && r.body?.stopped) {
@@ -961,10 +979,10 @@ async function cutoverSitting(c     , move        , first     , o               
     if (!c.json) c.io.err(`handover: launched ${clean(run.id)}`);
     return r.body?.run ?? run;
   };
-  const owner = async (step        , question        , word        , why        , how        ) => {
+  const owner = async (step               , question        , word        , why        , how        ) => {
     const typed = c.io.terminal ? await c.io.terminal([], `\n${question} Type "${word}" when it is; anything else stops: `) : null;
     if (typed === null || typed.trim() !== word) return wait("the Platform's owner, at this terminal", why, how);
-    await record(step, "done", null, "said at the terminal by the person running the sitting");
+    if (step !== null) await record(step, "done", null, "said at the terminal by the person running the sitting");
     return null;
   };
   for (let guard = 0; guard < CUTOVER_STEPS.length * 3; guard++) {
@@ -1024,14 +1042,14 @@ async function cutoverSitting(c     , move        , first     , o               
         const until = c.now() + CUTOVER_RELEASE_MAX_MS;
         let recorded = ref !== null;
         if (!recorded) {
-          code = await prepareHandover();
+          code = typeof st.unreadable === "string" ? await unreadableStop(st.unreadable) : await prepareHandover();
           if (code !== null) break;
         }
         for (;;) {
           const r = await api.call("POST", `/moves/${move}/cutover/repoint`, {});
           if (r.status < 200 || r.status >= 300) {
             const why = refusal(r).message;
-            code = recorded ? await fail(step, why) : await wait("the operator", `The repoint was not released: ${why}`, `glow releases ${app}`);
+            code = recorded ? await fail(step, why) : r.body?.error === "unreadable_encrypted" ? await unreadableStop(why) : await wait("the operator", `The repoint was not released: ${why}`, `glow releases ${app}`);
             break;
           }
           const b = r.body ?? {};
@@ -1123,7 +1141,30 @@ async function cutoverSitting(c     , move        , first     , o               
         code = await exportsUntil(step, ref, false);
         break;
       case "schedules": {
-        const on = await api.ok("POST", `/moves/${move}/cutover/schedules`, {});
+        const answers                                                 = {};
+        let on      = null;
+        while (on === null) {
+          const r = await api.call("POST", `/moves/${move}/cutover/schedules`, answers);
+          if (r.status >= 200 && r.status < 300) {
+            on = r.body;
+            break;
+          }
+          const why = String(r.body?.error ?? "");
+          const said = clean(r.body?.message ?? "");
+          if (r.status === 409 && /^shopify_config_(failed|rolled_back|missing)$/.test(why) && answers.goOnDespite !== why) {
+            const typed = c.io.terminal ? await c.io.terminal([], `\n${said}\nIf you know the live Shopify app already points at the Platform (you deployed the config by hand), type "go on anyway"; anything else stops: `) : null;
+            if (typed?.trim() !== "go on anyway") {
+              code = await wait("the Platform's owner", said, `glow releases ${app}`);
+              break;
+            }
+            answers.goOnDespite = why;
+          } else if (r.status === 409 && why === "source_schedules_unconfirmed" && !answers.sourceStopped) {
+            code = await owner(null, "Check the Source now: every schedule there must be stopped, or emails and purchases can happen twice.", "stopped", said, "In Gadget's production logs, check that no scheduled action has run since the Source went quiet.");
+            if (code !== null) break;
+            answers.sourceStopped = true;
+          } else throw refusal(r);
+        }
+        if (on === null) break;
         const ws         = String(on.worker?.status ?? "none");
         if (!c.json) c.io.err(`schedules: ${clean(on.worker?.message ?? "")}`);
         if (ws === "failed") {
@@ -1193,6 +1234,26 @@ async function cutoverSitting(c     , move        , first     , o               
     if (code !== null) return code;
   }
   return wait("the operator", "The sitting went round more times than it has steps.", `glow migrate cutover ${move}`);
+}
+const ENCRYPTED_COLUMNS = "kit/encrypted-columns.json";
+function encryptedColumnsIn(dir        )           {
+  const file = join(dir, ENCRYPTED_COLUMNS);
+  if (!existsSync(file)) return [];
+  const name = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+  const bad = () => usage(`${ENCRYPTED_COLUMNS} is not a list of fields for each model, as { "<model>": ["<field>"] }.`);
+  let v         ;
+  try {
+    v = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    throw bad();
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw bad();
+  const named = Object.entries(v).flatMap(([model, fields]) => {
+    if (!name.test(model) || !Array.isArray(fields) || !fields.length || !fields.every((f) => typeof f === "string" && name.test(f))) throw bad();
+    return fields.map((f) => `${model}.${f}`);
+  });
+  if (named.length > 200) throw bad();
+  return [...new Set(named)].sort();
 }
 const REHEARSE_CASES = "kit/compare-cases.ts";
 const REHEARSE_PERMISSIONS = "accessControl/permissions.gadget.ts";
